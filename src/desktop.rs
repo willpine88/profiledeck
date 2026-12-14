@@ -74,6 +74,16 @@ struct BrowserWindows {
     restart_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CaptureKind {
+    Spawned,
+    Restored(usize),
+}
+
+fn select_capture<T>(matches: impl Iterator<Item = (T, CaptureKind)>) -> Option<(T, CaptureKind)> {
+    matches.min_by_key(|(_, kind)| *kind)
+}
+
 enum UpdateEvent {
     Checked(Result<Option<update::Update>, String>),
     Downloaded(Result<PathBuf, String>),
@@ -508,7 +518,7 @@ impl Desktop {
             }
             let pid = browser::process_id(new);
             let app_id = browser::profile_app_id(new);
-            let mut matches = self
+            let matches = self
                 .slots
                 .iter_mut()
                 .enumerate()
@@ -543,11 +553,16 @@ impl Desktop {
                             .restart_at
                             .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
                     }
-                    (spawned || exact_profile).then_some((index, windows))
+                    let kind = if spawned {
+                        CaptureKind::Spawned
+                    } else if exact_profile {
+                        CaptureKind::Restored(0)
+                    } else {
+                        return None;
+                    };
+                    Some(((index, windows), kind))
                 });
-            if let Some((index, windows)) = matches.next()
-                && matches.next().is_none()
-            {
+            if let Some(((index, windows), _)) = select_capture(matches) {
                 let foreground = unsafe { GetForegroundWindow() } == new;
                 if let Ok(window) = Docked::attach(new, hwnd) {
                     windows.last_pid = window.pid;
@@ -1345,6 +1360,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prioritizes_the_source_pane_and_distributes_restored_windows_to_empty_panes() {
+        assert_eq!(
+            select_capture([(1, CaptureKind::Restored(0)), (4, CaptureKind::Spawned)].into_iter()),
+            Some((4, CaptureKind::Spawned))
+        );
+        assert_eq!(
+            select_capture(
+                [(1, CaptureKind::Restored(0)), (4, CaptureKind::Restored(0))].into_iter()
+            ),
+            Some((1, CaptureKind::Restored(0)))
+        );
+        assert_eq!(
+            select_capture(
+                [(1, CaptureKind::Restored(1)), (4, CaptureKind::Restored(0))].into_iter()
+            ),
+            Some((4, CaptureKind::Restored(0)))
+        );
+    }
 
     #[test]
     fn adding_to_a_sparse_layout_keeps_occupied_slots_visible() {
