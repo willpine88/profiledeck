@@ -1,0 +1,30 @@
+[package]
+name = "profiledeck"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[dependencies]
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+nsh-base = { version = "=0.8.1", default-features = false }
+nsh-core = "=0.8.1"
+nsh-platform-windows = { version = "=0.8.1", default-features = false }
+sha2 = "0.10"
+ureq = { version = "3", features = ["json"] }
+url = "2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
