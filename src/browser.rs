@@ -47,36 +47,56 @@ pub fn search(profile: &Profile, query: &str) -> Result<(), String> {
 
 pub struct Pending {
     title: String,
-    file: PathBuf,
     deadline: Instant,
     browser: Browser,
 }
 
-impl Pending {
-    pub fn launch(profile: &Profile, slot: usize) -> Result<Self, String> {
+#[derive(Default)]
+pub struct StartupPages(Vec<PathBuf>);
+
+impl StartupPages {
+    fn create(&mut self) -> std::io::Result<(String, PathBuf, std::fs::File)> {
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
-        let Some(exe) = executable(profile.browser) else {
-            return Err(format!("{} is not installed.", profile.browser.name()));
-        };
         let title = format!(
             "ProfileDeck {}-{}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
-        let file = std::env::temp_dir().join(format!("{title}.html"));
+        let path = std::env::temp_dir().join(format!("{title}.html"));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        self.0.push(path.clone());
+        Ok((title, path, file))
+    }
+}
+
+impl Drop for StartupPages {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Pending {
+    pub fn launch(
+        profile: &Profile,
+        slot: usize,
+        pages: &mut StartupPages,
+    ) -> Result<Self, String> {
+        let Some(exe) = executable(profile.browser) else {
+            return Err(format!("{} is not installed.", profile.browser.name()));
+        };
+        let (title, path, mut page) = pages.create().map_err(|e| e.to_string())?;
         let pending = Self {
             title,
-            file,
             deadline: Instant::now() + Duration::from_secs(35),
             browser: profile.browser,
         };
-        let url = url::Url::from_file_path(&pending.file)
+        let url = url::Url::from_file_path(&path)
             .map_err(|()| "Could not create the browser startup URL.")?;
-        let mut page = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&pending.file)
-            .map_err(|e| e.to_string())?;
         write!(page, r##"<!doctype html><html lang="en"><meta charset="utf-8"><title>{}</title><style>
           :root {{color-scheme:dark;--accent:#{:06x};font:14px/1.5 "Segoe UI Variable","Segoe UI",sans-serif;color:#eff4fd;background:#131a25}}
           * {{box-sizing:border-box}} body {{margin:0;min-height:100vh;padding:22px;display:grid;place-items:center;
@@ -131,12 +151,6 @@ impl Pending {
         };
         let _ = unsafe { EnumWindows(Some(inspect), LPARAM(&mut find as *mut _ as isize)) };
         find.hwnd
-    }
-}
-
-impl Drop for Pending {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.file);
     }
 }
 
@@ -376,6 +390,25 @@ impl Drop for Docked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_page_lives_for_the_session_not_just_the_pending_launch() {
+        let mut pages = StartupPages::default();
+        let (title, path, mut file) = pages.create().unwrap();
+        file.write_all(b"workspace").unwrap();
+        drop(file);
+        {
+            let pending = Pending {
+                title,
+                deadline: Instant::now(),
+                browser: Browser::Chrome,
+            };
+            assert!(pending.expired());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"workspace");
+        drop(pages);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn docked_style_preserves_top_level_input_without_adding_taskbar_buttons() {

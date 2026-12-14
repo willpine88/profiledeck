@@ -1,5 +1,5 @@
 use crate::{
-    browser::{self, Docked, Pending},
+    browser::{self, Docked, Pending, StartupPages},
     profiles::{self, Browser, Profile},
     toolbar, update, window_events,
 };
@@ -142,6 +142,7 @@ struct Desktop {
     clean_backup_at: Option<Instant>,
     panes: Vec<(usize, RECT)>,
     _hooks: Option<window_events::Hooks>,
+    startup_pages: StartupPages,
 }
 
 thread_local! {
@@ -174,6 +175,7 @@ impl Desktop {
             clean_backup_at: Some(Instant::now() + Duration::from_secs(1)),
             panes: Vec::new(),
             _hooks: None,
+            startup_pages: StartupPages::default(),
         };
         app.refresh_profiles();
         app
@@ -290,7 +292,7 @@ impl Desktop {
         else {
             return false;
         };
-        match Pending::launch(&profile, self.snapshot.active) {
+        match Pending::launch(&profile, self.snapshot.active, &mut self.startup_pages) {
             Ok(pending) => {
                 self.snapshot.status =
                     format!("Opening {} · {}…", profile.browser.name(), profile.name);
@@ -438,7 +440,7 @@ impl Desktop {
                 if windows.windows.is_empty() {
                     let closed = *windows.closed.get_or_insert_with(window_events::now);
                     if windows.restart_at.is_some_and(|at| Instant::now() >= at) {
-                        match Pending::launch(profile, index) {
+                        match Pending::launch(profile, index, &mut self.startup_pages) {
                             Ok(pending) => *window = Window::Pending(pending),
                             Err(error) => {
                                 self.snapshot.status =
