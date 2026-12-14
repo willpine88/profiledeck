@@ -35,3 +35,9 @@ test('address bar accepts URLs and search text but not privileged schemes', () =
     assert.equal(homeURL(value), null);
   }
 });
+
+test('bare internationalized domains navigate without changing search or localhost handling', () => {
+  assert.equal(addressURL('bücher.de'), 'https://xn--bcher-kva.de/');
+  assert.equal(addressURL('hello world'), 'https://www.bing.com/search?q=hello+world');
+  assert.equal(addressURL('localhost:3000'), 'http://localhost:3000/');
+});

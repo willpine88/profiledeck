@@ -32,7 +32,7 @@ function addressURL(input) {
   if (value === HOME) return HOME;
   const url = webURL(value);
   if (url) return url;
-  if (/^(?:localhost|(?:[a-z0-9-]+\.)+[a-z0-9-]+)(?::\d+)?(?:[/?#]\S*)?$/i.test(value)) {
+  if (/^(?:localhost|(?:[\p{L}\p{N}\p{M}-]+\.)+[\p{L}\p{N}\p{M}-]+)(?::\d+)?(?:[/?#]\S*)?$/iu.test(value)) {
     return webURL((/^localhost(?=[:/?#]|$)/i.test(value) ? 'http://' : 'https://') + value);
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
