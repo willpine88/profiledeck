@@ -34,6 +34,7 @@ const TIMER: usize = 1;
 const FOOTER_HEIGHT: i32 = 24;
 const PANE_HEADER: i32 = 24;
 const PANE_BORDER: i32 = 2;
+const RECOVERY_MS: u32 = 10_000;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
@@ -72,6 +73,19 @@ struct BrowserWindows {
     last_window: HWND,
     closed: Option<u32>,
     restart_at: Option<Instant>,
+    recovery: Option<Recovery>,
+}
+
+#[derive(Clone, Copy)]
+struct Recovery {
+    pid: u32,
+    started: u32,
+}
+
+impl Recovery {
+    fn accepts(self, pid: u32, created: u32) -> bool {
+        self.pid == pid && created.wrapping_sub(self.started) <= RECOVERY_MS
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -378,6 +392,7 @@ impl Desktop {
                                     windows: vec![window],
                                     closed: None,
                                     restart_at: None,
+                                    recovery: None,
                                 });
                             }
                             Err(err) => {
@@ -432,7 +447,7 @@ impl Desktop {
                             }
                         }
                         reflow = true;
-                    } else if window_events::now().wrapping_sub(closed) > 10_000 {
+                    } else if window_events::now().wrapping_sub(closed) > RECOVERY_MS {
                         *entry = None;
                         reflow = true;
                     }
@@ -539,12 +554,17 @@ impl Desktop {
                     });
                     let restarting = pid != windows.last_pid
                         && windows.closed.is_none_or(|closed| {
-                            event.created.wrapping_sub(closed) <= 10_000
+                            event.created.wrapping_sub(closed) <= RECOVERY_MS
                                 || closed.wrapping_sub(event.created) <= 2_000
                         })
                         && windows.windows.iter().all(|window| !window.is_live())
                         && browser::process_exited(windows.last_pid);
-                    if !(spawned || restarting) || !browser::process_matches(new, profile.browser) {
+                    let recovering = windows
+                        .recovery
+                        .is_some_and(|recovery| recovery.accepts(pid, event.created));
+                    if !(spawned || restarting || recovering)
+                        || !browser::process_matches(new, profile.browser)
+                    {
                         return None;
                     }
                     let exact_profile = windows.app_id.is_some() && windows.app_id == app_id;
@@ -556,15 +576,31 @@ impl Desktop {
                     let kind = if spawned {
                         CaptureKind::Spawned
                     } else if exact_profile {
-                        CaptureKind::Restored(0)
+                        CaptureKind::Restored(
+                            windows
+                                .windows
+                                .iter()
+                                .filter(|window| window.is_live())
+                                .count(),
+                        )
                     } else {
                         return None;
                     };
                     Some(((index, windows), kind))
                 });
-            if let Some(((index, windows), _)) = select_capture(matches) {
+            if let Some(((index, windows), kind)) = select_capture(matches) {
                 let foreground = unsafe { GetForegroundWindow() } == new;
                 if let Ok(window) = Docked::attach(new, hwnd) {
+                    if matches!(kind, CaptureKind::Restored(_))
+                        && !windows
+                            .recovery
+                            .is_some_and(|recovery| recovery.accepts(pid, event.created))
+                    {
+                        windows.recovery = Some(Recovery {
+                            pid,
+                            started: event.created,
+                        });
+                    }
                     windows.last_pid = window.pid;
                     windows.last_window = window.hwnd;
                     windows.windows.push(window);
@@ -1360,6 +1396,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_accepts_more_windows_from_the_replacement_process_without_resetting_the_deadline() {
+        let recovery = Recovery {
+            pid: 42,
+            started: u32::MAX - 100,
+        };
+        assert!(recovery.accepts(42, 20));
+        assert!(recovery.accepts(42, 9_899));
+        assert!(!recovery.accepts(42, 9_900));
+        assert!(!recovery.accepts(41, 20));
+    }
 
     #[test]
     fn prioritizes_the_source_pane_and_distributes_restored_windows_to_empty_panes() {
