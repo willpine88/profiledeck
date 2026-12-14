@@ -15,7 +15,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
+        Graphics::{
+            Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+            Gdi::*,
+        },
         System::{
             LibraryLoader::GetModuleHandleW,
             Ole::{OleInitialize, OleUninitialize},
@@ -28,12 +31,15 @@ use windows::{
 
 const APP_MESSAGE: u32 = WM_APP + 1;
 const TIMER: usize = 1;
+const FOOTER_HEIGHT: i32 = 24;
+const PANE_HEADER: i32 = 24;
+const PANE_BORDER: i32 = 2;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
     pub active: usize,
     pub layout: usize,
-    pub profile: String,
+    pub occupied: usize,
     pub status: String,
     pub search: bool,
 }
@@ -113,7 +119,7 @@ impl Desktop {
         let snapshot = Snapshot {
             active: 0,
             layout: 1,
-            profile: String::new(),
+            occupied: 0,
             status: String::new(),
             search: false,
         };
@@ -153,12 +159,14 @@ impl Desktop {
         };
     }
 
-    fn publish(&mut self) {
-        self.snapshot.profile = self.slots[self.snapshot.active].as_ref().map_or_else(
-            || "No profile selected".into(),
-            |slot| format!("{} · {}", slot.profile.browser.name(), slot.profile.name),
-        );
-        *self.shared.lock().unwrap() = self.snapshot.clone();
+    fn publish(&mut self) -> bool {
+        self.snapshot.occupied = self.slots.iter().flatten().count();
+        let mut shared = self.shared.lock().unwrap();
+        let changed = *shared != self.snapshot;
+        if changed {
+            *shared = self.snapshot.clone();
+        }
+        changed
     }
 
     fn actions(&mut self, hwnd: HWND) {
@@ -240,7 +248,7 @@ impl Desktop {
         else {
             return false;
         };
-        match Pending::launch(&profile) {
+        match Pending::launch(&profile, self.snapshot.active) {
             Ok(pending) => {
                 self.snapshot.status =
                     format!("Opening {} · {}…", profile.browser.name(), profile.name);
@@ -357,7 +365,15 @@ impl Desktop {
                     *slot = None;
                     reflow = true;
                 }
-                Window::Docked(_) => (),
+                Window::Docked(window) => match window.ensure_parent(hwnd) {
+                    Ok(repaired) => reflow |= repaired,
+                    Err(error) => {
+                        self.snapshot.status =
+                            format!("Could not restore the docked browser: {error}");
+                        *slot = None;
+                        reflow = true;
+                    }
+                },
             }
         }
         let mut gui = GUITHREADINFO {
@@ -415,9 +431,15 @@ impl Desktop {
                 _ => (),
             }
         }
-        self.publish();
+        let changed = self.publish();
         if reflow {
             self.reflow(hwnd);
+        } else if changed {
+            let mut footer = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut footer) }.is_ok() {
+                footer.top = footer.bottom - scale_for(hwnd)(FOOTER_HEIGHT);
+                let _ = unsafe { InvalidateRect(Some(hwnd), Some(&footer), false) };
+            }
         }
     }
 
@@ -426,52 +448,157 @@ impl Desktop {
         if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
             return;
         }
-        let scale = unsafe { GetDpiForWindow(hwnd) }.max(96);
-        let dp = |pixels: i32| pixels * scale as i32 / 96;
+        if client.right == 0 || client.bottom == 0 {
+            return;
+        }
+        let dp = scale_for(hwnd);
         let top = dp(if self.snapshot.search {
             toolbar::SEARCH_HEIGHT
         } else {
             toolbar::HEIGHT
         });
+        let mut changes = Vec::with_capacity(7);
         if let Some(toolbar) = &self.toolbar {
-            let _ = unsafe { MoveWindow(toolbar.hwnd(), 0, 0, client.right, top, true) };
+            queue_position(
+                hwnd,
+                toolbar.hwnd(),
+                Some(RECT {
+                    right: client.right,
+                    bottom: top,
+                    ..Default::default()
+                }),
+                &mut changes,
+            );
         }
         self.panes = layout(
             self.snapshot.layout,
             self.snapshot.active,
             client.right,
-            client.bottom,
+            client.bottom - dp(FOOTER_HEIGHT),
             top,
             dp(8),
         );
+        let mut browser_bounds = [None; 6];
         for (slot, entry) in self.slots.iter().enumerate() {
             if let Some(Slot {
                 window: Window::Docked(window),
                 ..
             }) = entry
             {
-                unsafe {
-                    if let Some((_, rect)) = self.panes.iter().find(|(visible, _)| *visible == slot)
-                    {
-                        let border = dp(2);
-                        let _ = MoveWindow(
-                            window.hwnd,
-                            rect.left + border,
-                            rect.top + border,
-                            (rect.right - rect.left - 2 * border).max(1),
-                            (rect.bottom - rect.top - 2 * border).max(1),
-                            true,
-                        );
-                        if !IsWindowVisible(window.hwnd).as_bool() {
-                            let _ = ShowWindow(window.hwnd, SW_SHOWNA);
-                        }
-                    } else {
-                        let _ = ShowWindow(window.hwnd, SW_HIDE);
-                    }
-                }
+                let bounds =
+                    self.panes
+                        .iter()
+                        .find(|(visible, _)| *visible == slot)
+                        .map(|(_, rect)| {
+                            let border = dp(PANE_BORDER);
+                            RECT {
+                                left: rect.left + border,
+                                top: rect.top + dp(PANE_HEADER),
+                                right: (rect.right - border).max(rect.left + border + 1),
+                                bottom: (rect.bottom - border).max(rect.top + dp(PANE_HEADER) + 1),
+                            }
+                        });
+                queue_position(hwnd, window.hwnd, bounds, &mut changes);
+                browser_bounds[slot] = bounds;
+            }
+        }
+        position_children(&changes);
+        for (slot, bounds) in self.slots.iter_mut().zip(browser_bounds) {
+            if let (
+                Some(Slot {
+                    window: Window::Docked(window),
+                    ..
+                }),
+                Some(bounds),
+            ) = (slot, bounds)
+            {
+                window.round(
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    dp(7),
+                );
             }
         }
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+}
+
+fn scale_for(hwnd: HWND) -> impl Fn(i32) -> i32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+    move |pixels| (pixels * dpi + 48) / 96
+}
+
+struct ChildPosition(HWND, RECT, SET_WINDOW_POS_FLAGS);
+
+fn queue_position(host: HWND, child: HWND, bounds: Option<RECT>, changes: &mut Vec<ChildPosition>) {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe {
+        let visible = GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+        if let Some(bounds) = bounds {
+            let mut current = RECT::default();
+            if visible && GetWindowRect(child, &mut current).is_ok() {
+                let mut corners = [
+                    POINT {
+                        x: current.left,
+                        y: current.top,
+                    },
+                    POINT {
+                        x: current.right,
+                        y: current.bottom,
+                    },
+                ];
+                MapWindowPoints(None, Some(host), &mut corners);
+                if (corners[0].x, corners[0].y, corners[1].x, corners[1].y)
+                    == (bounds.left, bounds.top, bounds.right, bounds.bottom)
+                {
+                    return;
+                }
+            }
+            changes.push(ChildPosition(child, bounds, flags | SWP_SHOWWINDOW));
+        } else if visible {
+            changes.push(ChildPosition(
+                child,
+                RECT::default(),
+                flags | SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+            ));
+        }
+    }
+}
+
+fn position_children(changes: &[ChildPosition]) {
+    if changes.is_empty() {
+        return;
+    }
+    unsafe {
+        let deferred = (|| {
+            let mut batch = BeginDeferWindowPos(changes.len() as i32)?;
+            for &ChildPosition(child, rect, flags) in changes {
+                batch = DeferWindowPos(
+                    batch,
+                    child,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    flags,
+                )?;
+            }
+            EndDeferWindowPos(batch)
+        })();
+        if deferred.is_err() {
+            for &ChildPosition(child, rect, flags) in changes {
+                let _ = SetWindowPos(
+                    child,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    flags,
+                );
+            }
+        }
     }
 }
 
@@ -575,69 +702,228 @@ fn menu(hwnd: HWND, fill: impl FnOnce(&Menu)) -> usize {
     }
 }
 
-fn paint(hwnd: HWND, app: Option<&Desktop>) {
-    fn brush(color: u32) -> HBRUSH {
-        unsafe {
-            CreateSolidBrush(COLORREF(
-                ((color & 0xff) << 16) | (color & 0xff00) | (color >> 16),
-            ))
-        }
+fn colorref(color: u32) -> COLORREF {
+    COLORREF(((color & 0xff) << 16) | (color & 0xff00) | (color >> 16))
+}
+
+fn fill(dc: HDC, rect: &RECT, color: u32) {
+    unsafe {
+        let brush = CreateSolidBrush(colorref(color));
+        FillRect(dc, rect, brush);
+        let _ = DeleteObject(brush.into());
     }
+}
+
+fn rounded(dc: HDC, rect: &RECT, diameter: i32, color: u32) {
+    unsafe {
+        let region = CreateRoundRectRgn(
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            diameter,
+            diameter,
+        );
+        let brush = CreateSolidBrush(colorref(color));
+        let _ = FillRgn(dc, region, brush);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(region.into());
+    }
+}
+
+fn draw_text(dc: HDC, value: &str, mut rect: RECT, color: u32, align: DRAW_TEXT_FORMAT) {
+    unsafe {
+        SetTextColor(dc, colorref(color));
+        DrawTextW(
+            dc,
+            &mut value.encode_utf16().collect::<Vec<_>>(),
+            &mut rect,
+            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX | align,
+        );
+    }
+}
+
+fn paint_deck(dc: HDC, dirty: &RECT, client: RECT, dp: impl Fn(i32) -> i32, app: Option<&Desktop>) {
+    fill(dc, dirty, 0x101319);
+    let Some(app) = app else { return };
+    unsafe {
+        let font = CreateFontW(
+            -dp(12),
+            0,
+            0,
+            0,
+            FW_MEDIUM.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            DEFAULT_PITCH.0 as u32,
+            w!("Segoe UI Variable"),
+        );
+        let original_font = SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        for &(slot, rect) in &app.panes {
+            if rect.right <= dirty.left
+                || rect.left >= dirty.right
+                || rect.bottom <= dirty.top
+                || rect.top >= dirty.bottom
+            {
+                continue;
+            }
+            let active = slot == app.snapshot.active;
+            let accent = toolbar::PROFILE_COLORS[slot];
+            let border = dp(PANE_BORDER);
+            rounded(dc, &rect, dp(18), if active { 0xf0a15c } else { 0x303746 });
+            let inset = RECT {
+                left: rect.left + border,
+                top: rect.top + border,
+                right: rect.right - border,
+                bottom: rect.bottom - border,
+            };
+            rounded(dc, &inset, dp(14), 0x1a202b);
+            let center = rect.top + dp(PANE_HEADER / 2);
+            rounded(
+                dc,
+                &RECT {
+                    left: inset.left + dp(9),
+                    right: inset.left + dp(15),
+                    top: center - dp(3),
+                    bottom: center + dp(3),
+                },
+                dp(6),
+                accent,
+            );
+            let name = app.slots[slot].as_ref().map_or_else(
+                || format!("Profile {:02}", slot + 1),
+                |entry| {
+                    format!(
+                        "{}  ·  {}",
+                        entry.profile.name,
+                        entry.profile.browser.name()
+                    )
+                },
+            );
+            draw_text(
+                dc,
+                &name,
+                RECT {
+                    left: inset.left + dp(22),
+                    right: inset.right - dp(8),
+                    top: inset.top,
+                    bottom: rect.top + dp(PANE_HEADER),
+                },
+                accent,
+                DT_LEFT,
+            );
+            let prompt = match &app.slots[slot] {
+                None => "Choose an Edge or Chrome profile",
+                Some(Slot {
+                    window: Window::Pending(_),
+                    ..
+                }) => "Opening browser…",
+                _ => continue,
+            };
+            draw_text(
+                dc,
+                prompt,
+                RECT {
+                    top: rect.top + dp(PANE_HEADER),
+                    ..inset
+                },
+                0xa5b2c7,
+                DT_CENTER,
+            );
+        }
+        let footer = RECT {
+            top: client.bottom - dp(FOOTER_HEIGHT),
+            ..client
+        };
+        fill(dc, &footer, 0x181c24);
+        let center = footer.top + dp(FOOTER_HEIGHT / 2);
+        rounded(
+            dc,
+            &RECT {
+                left: dp(13),
+                right: dp(19),
+                top: center - dp(3),
+                bottom: center + dp(3),
+            },
+            dp(6),
+            0x6ed8b3,
+        );
+        draw_text(
+            dc,
+            "Independent sessions",
+            RECT {
+                left: dp(26),
+                right: dp(155),
+                ..footer
+            },
+            0xa5b2c7,
+            DT_LEFT,
+        );
+        draw_text(
+            dc,
+            &app.snapshot.status,
+            RECT {
+                left: dp(160),
+                right: client.right - dp(155),
+                ..footer
+            },
+            0xa5b2c7,
+            DT_CENTER,
+        );
+        draw_text(
+            dc,
+            &format!("PROFILE {:02} ACTIVE", app.snapshot.active + 1),
+            RECT {
+                left: client.right - dp(150),
+                right: client.right - dp(14),
+                ..footer
+            },
+            0xa5b2c7,
+            DT_RIGHT,
+        );
+        SelectObject(dc, original_font);
+        let _ = DeleteObject(font.into());
+    }
+}
+
+fn paint(hwnd: HWND, app: Option<&Desktop>) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        let background = brush(0x101319);
-        FillRect(dc, &ps.rcPaint, background);
-        let _ = DeleteObject(background.into());
-        if let Some(app) = app {
-            let inactive = brush(0x303746);
-            let active = brush(0xf0a15c);
-            let empty = brush(0x202632);
-            let font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0xc6b4aa));
-            for &(slot, rect) in &app.panes {
-                let filled = matches!(
-                    &app.slots[slot],
-                    Some(Slot {
-                        window: Window::Docked(_),
-                        ..
-                    })
+        let dirty = ps.rcPaint;
+        let width = dirty.right - dirty.left;
+        let height = dirty.bottom - dirty.top;
+        let mut client = RECT::default();
+        if width > 0 && height > 0 && GetClientRect(hwnd, &mut client).is_ok() {
+            let memory = CreateCompatibleDC(Some(dc));
+            let bitmap = CreateCompatibleBitmap(dc, width, height);
+            if !memory.is_invalid() && !bitmap.is_invalid() {
+                let original = SelectObject(memory, bitmap.into());
+                let _ = SetViewportOrgEx(memory, -dirty.left, -dirty.top, None);
+                paint_deck(memory, &dirty, client, scale_for(hwnd), app);
+                let _ = BitBlt(
+                    dc,
+                    dirty.left,
+                    dirty.top,
+                    width,
+                    height,
+                    Some(memory),
+                    dirty.left,
+                    dirty.top,
+                    SRCCOPY,
                 );
-                let border = if slot == app.snapshot.active {
-                    active
-                } else {
-                    inactive
-                };
-                let mut inset = RECT {
-                    left: rect.left + 2,
-                    top: rect.top + 2,
-                    right: rect.right - 2,
-                    bottom: rect.bottom - 2,
-                };
-                FillRect(dc, &rect, border);
-                if !filled {
-                    FillRect(dc, &inset, empty);
-                    let prompt = if app.slots[slot].is_some() {
-                        "Opening browser…"
-                    } else {
-                        "Choose a profile from Edge / Chrome"
-                    };
-                    let mut text: Vec<u16> = format!("Pane {}   ·   {prompt}", slot + 1)
-                        .encode_utf16()
-                        .collect();
-                    DrawTextW(
-                        dc,
-                        &mut text,
-                        &mut inset,
-                        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
-                    );
-                }
+                SelectObject(memory, original);
+            } else {
+                paint_deck(dc, &dirty, client, scale_for(hwnd), app);
             }
-            SelectObject(dc, font);
-            let _ = DeleteObject(inactive.into());
-            let _ = DeleteObject(active.into());
-            let _ = DeleteObject(empty.into());
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
         }
         let _ = EndPaint(hwnd, &ps);
     }
@@ -650,6 +936,7 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_ERASEBKGND => LRESULT(1),
         APP_MESSAGE | WM_SIZE | WM_TIMER => {
             DESKTOP.with(|desktop| {
                 if let Ok(mut desktop) = desktop.try_borrow_mut()
@@ -770,6 +1057,13 @@ fn open() -> windows::core::Result<()> {
             Some(instance),
             None,
         )?;
+        let dark = 1u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
         set_ui_sets(vec![nsh_base::registry()]);
         let mut app = Desktop::new();
         app.publish();

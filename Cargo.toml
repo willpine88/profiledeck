@@ -1,6 +1,6 @@
 [package]
 name = "profiledeck"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.97"
 publish = false
@@ -19,6 +19,7 @@ ureq = { version = "3", features = ["json"] }
 url = "2"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_LibraryLoader",

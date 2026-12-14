@@ -5,47 +5,93 @@ use nsh_core::{
     prelude::*,
 };
 use std::{
+    rc::Rc,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-pub const HEIGHT: i32 = 76;
-pub const SEARCH_HEIGHT: i32 = 114;
+pub const HEIGHT: i32 = 52;
+pub const SEARCH_HEIGHT: i32 = 92;
+pub const PROFILE_COLORS: [u32; 6] = [0xf5a764, 0x72b3fa, 0x6ed8b3, 0xb99bfc, 0xf188a5, 0xe5cd76];
+const FONT: &str = "Segoe UI Variable";
 
 fn label(value: &'static str) -> impl IntoElement {
     text(value)
+        .font_family(FONT)
         .text_color(rgb(0xaab4c6))
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
 }
 
 fn control(
-    value: &'static str,
+    name: &'static str,
     width: f32,
+    background: u32,
     selected: impl Fn() -> bool + 'static,
     click: impl Fn() + 'static,
+    content: impl IntoElement,
 ) -> impl IntoElement {
+    let selected = Rc::new(selected);
+    let ring = selected.clone();
     button()
+        .accessibility_label(name)
+        .tooltip(text(name).font_family(FONT))
         .w(px(width))
-        .h(px(30.0))
+        .h(px(28.0))
         .items_center()
         .justify_center()
-        .rounded(px(if width < 30.0 { 14.0 } else { 6.0 }))
+        .rounded(px(if width == 28.0 { 14.0 } else { 6.0 }))
+        .border_1()
+        .border_color(move || {
+            if ring() {
+                rgb(0xe79855)
+            } else {
+                rgb(background)
+            }
+        })
         .bg(move || {
             if selected() {
-                rgb(0x75451e)
+                rgb(0x423125)
             } else {
-                rgb(0x252c39)
+                rgb(background)
             }
         })
         .hover(|s| s.bg(rgb(0x3d4758)))
+        .active(|s| s.bg(rgb(0x4e3829)))
         .on_press(click)
-        .child(
-            text(value)
-                .text_color(rgb(0xf1e7dd))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::SEMIBOLD),
-        )
+        .child(content)
+}
+
+fn caption(value: &'static str) -> impl IntoElement {
+    text(value)
+        .font_family(FONT)
+        .text_color(rgb(0xe1e6ef))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+fn icon(value: &'static str) -> impl IntoElement {
+    text(value)
+        .font_family("Segoe MDL2 Assets")
+        .text_color(rgb(0xbfcce0))
+        .text_size(px(13.0))
+}
+
+fn divider() -> impl IntoElement {
+    view().w(px(1.0)).h(px(24.0)).bg(rgb(0x393f4c))
+}
+
+fn grid(count: usize, columns: usize, color: u32, filled: bool) -> impl IntoElement {
+    (0..count.div_ceil(columns)).fold(view().flex_col().gap(px(2.0)), |grid, _| {
+        grid.child((0..columns).fold(view().flex_row().gap(px(2.0)), |row, _| {
+            let dot = view().w(px(5.0)).h(px(5.0)).rounded(px(1.0));
+            row.child(if filled {
+                dot.bg(rgb(color))
+            } else {
+                dot.border_1().border_color(rgb(color))
+            })
+        }))
+    })
 }
 
 #[derive(Clone, Default)]
@@ -118,94 +164,128 @@ fn toolbar(ToolbarProps { host, shared, link }: ToolbarProps) -> impl IntoElemen
         |row, (index, value)| {
             row.child(control(
                 value,
-                27.0,
+                28.0,
+                0x252c39,
                 move || snapshot.with(|s| s.active == index),
                 {
                     let dispatch = dispatch.clone();
                     move || dispatch(Action::Activate(index))
                 },
+                text(value)
+                    .font_family(FONT)
+                    .text_color(rgb(PROFILE_COLORS[index]))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::BOLD),
             ))
         },
     );
-    let layouts = [(1, "1"), (2, "2"), (4, "4"), (6, "6")].into_iter().fold(
-        view().flex_row().gap(px(4.0)),
-        |row, (count, value)| {
+    let layouts = [
+        (1, 1, "One pane"),
+        (2, 2, "Two panes"),
+        (4, 2, "Four panes"),
+        (6, 3, "Six panes"),
+    ]
+    .into_iter()
+    .fold(
+        view()
+            .flex_row()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(rgb(0x11151b)),
+        |row, (count, columns, name)| {
             row.child(control(
-                value,
-                28.0,
+                name,
+                30.0,
+                0x11151b,
                 move || snapshot.with(|s| s.layout == count),
                 {
                     let dispatch = dispatch.clone();
                     move || dispatch(Action::Layout(count))
                 },
+                grid(count, columns, 0xbfcce0, false),
             ))
         },
     );
     view()
         .flex_1()
         .bg(rgb(0x181c24))
-        .px(px(12.0))
+        .px(px(14.0))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .h(px(48.0))
-                .gap(px(8.0))
-                .child(text("▦").text_color(rgb(0xf5a764)).text_size(px(21.0)))
+                .h(px(52.0))
+                .gap(px(9.0))
+                .child(
+                    view()
+                        .p(px(6.0))
+                        .rounded(px(7.0))
+                        .bg(rgb(0x37291f))
+                        .child(grid(4, 2, 0xf5a764, true)),
+                )
                 .child(
                     text("ProfileDeck")
+                        .font_family(FONT)
                         .text_color(rgb(0xf2f5fb))
                         .text_size(px(16.0))
                         .font_weight(FontWeight::BOLD),
                 )
+                .child(
+                    text(move || snapshot.with(|s| format!("{}/6", s.occupied)))
+                        .font_family(FONT)
+                        .text_color(rgb(0xaab4c6))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(divider())
                 .child(label("PROFILES"))
                 .child(pills)
-                .child(control("Edge / Chrome ▾", 104.0, || false, {
-                    let dispatch = dispatch.clone();
-                    move || dispatch(Action::Pick)
-                }))
+                .child(control(
+                    "Choose an Edge or Chrome profile",
+                    108.0,
+                    0x252c39,
+                    || false,
+                    {
+                        let dispatch = dispatch.clone();
+                        move || dispatch(Action::Pick)
+                    },
+                    caption("Edge / Chrome ▾"),
+                ))
+                .child(divider())
                 .child(label("LAYOUT"))
                 .child(layouts)
                 .child(view().flex_1())
-                .child(control("+", 32.0, || false, {
-                    let dispatch = dispatch.clone();
-                    move || dispatch(Action::Add)
-                }))
+                .child(control(
+                    "Add profile",
+                    30.0,
+                    0x252c39,
+                    || false,
+                    {
+                        let dispatch = dispatch.clone();
+                        move || dispatch(Action::Add)
+                    },
+                    icon("\u{E710}"),
+                ))
                 .child(control(
                     "Search",
-                    58.0,
+                    30.0,
+                    0x252c39,
                     move || snapshot.with(|s| s.search),
                     {
                         let dispatch = dispatch.clone();
                         move || dispatch(Action::ToggleSearch)
                     },
+                    icon("\u{E721}"),
                 ))
                 .child(control(
                     "Settings",
-                    64.0,
+                    30.0,
+                    0x252c39,
                     || false,
                     move || dispatch(Action::Settings),
+                    icon("\u{E713}"),
                 )),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .h(px(26.0))
-                .gap(px(8.0))
-                .child(
-                    text(move || {
-                        snapshot.with(|s| format!("PANE {}  ·  {}", s.active + 1, s.profile))
-                    })
-                    .text_color(rgb(0xffc38f))
-                    .text_size(px(12.0)),
-                )
-                .child(view().flex_1())
-                .child(
-                    text(move || snapshot.with(|s| s.status.clone()))
-                        .text_color(rgb(0xaab4c6))
-                        .text_size(px(12.0)),
-                ),
         )
         .child(when(
             move || snapshot.with(|s| s.search),
@@ -229,7 +309,14 @@ fn toolbar(ToolbarProps { host, shared, link }: ToolbarProps) -> impl IntoElemen
                             .on_change(move |value: &str| query.set(value.to_owned()))
                             .on_submit(move |_: &str| submit_on_enter()),
                     )
-                    .child(control("Go", 48.0, || false, submit.clone()))
+                    .child(control(
+                        "Go",
+                        48.0,
+                        0x252c39,
+                        || false,
+                        submit.clone(),
+                        caption("Go"),
+                    ))
             },
         ))
 }

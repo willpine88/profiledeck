@@ -1,4 +1,7 @@
-use crate::profiles::{Browser, Profile};
+use crate::{
+    profiles::{Browser, Profile},
+    toolbar::PROFILE_COLORS,
+};
 use std::{
     ffi::OsStr,
     io::Write,
@@ -8,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::{Foundation::*, System::Threading::*, UI::WindowsAndMessaging::*},
+    Win32::{Foundation::*, Graphics::Gdi::*, System::Threading::*, UI::WindowsAndMessaging::*},
     core::BOOL,
 };
 
@@ -45,7 +48,7 @@ pub struct Pending {
 }
 
 impl Pending {
-    pub fn launch(profile: &Profile) -> Result<Self, String> {
+    pub fn launch(profile: &Profile, slot: usize) -> Result<Self, String> {
         static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
         let Some(exe) = executable(profile.browser) else {
             return Err(format!("{} is not installed.", profile.browser.name()));
@@ -69,11 +72,18 @@ impl Pending {
             .create_new(true)
             .open(&pending.file)
             .map_err(|e| e.to_string())?;
-        write!(page, r#"<!doctype html><html lang="en"><meta charset="utf-8"><title>{}</title><style>
-          :root {{color-scheme:dark}} body {{background:#151a23;color:#e1e6ef;font:16px system-ui;
-          margin:10vh auto;padding:20px;max-width:36rem}} h1 {{color:#f5a764}}
-          </style><h1>ProfileDeck</h1><p>Your existing {} profile is ready. Use the browser address bar to start browsing.</p>"#,
-          pending.title, profile.browser.name()).map_err(|e| e.to_string())?;
+        write!(page, r##"<!doctype html><html lang="en"><meta charset="utf-8"><title>{}</title><style>
+          :root {{color-scheme:dark;--accent:#{:06x};font:14px/1.5 "Segoe UI Variable","Segoe UI",sans-serif;color:#eff4fd;background:#131a25}}
+          * {{box-sizing:border-box}} body {{margin:0;min-height:100vh;padding:22px;display:grid;place-items:center;
+          background:radial-gradient(ellipse at 95% 0%,color-mix(in srgb,var(--accent) 15%,#111925),transparent 72%),#131a25}}
+          main {{width:min(100%,350px)}} small {{color:var(--accent);font-weight:700;letter-spacing:.13em}}
+          h1 {{margin:5px 0 1px;font-size:clamp(26px,8vw,40px);line-height:1.1;letter-spacing:-.035em}}
+          p {{margin:0;color:#b8c6d9}} form {{display:flex;gap:10px;margin-top:16px;padding:7px 10px;background:#202a39;border:1px solid #3d4a60;border-radius:7px}}
+          form:focus-within {{border-color:var(--accent)}} input {{width:100%;background:transparent;border:0;outline:0;color:inherit;font:inherit}}
+          </style><main><small>◆ &nbsp; BROWSER WORKSPACE · {:02}</small><h1>Profile {}</h1>
+          <p>Browsing with your existing {} session.</p><form action="https://www.bing.com/search">
+          <span aria-hidden="true">&#8981;</span><input type="search" name="q" aria-label="Search with Bing" placeholder="Search with Bing" required>
+          </form></main>"##, pending.title, PROFILE_COLORS[slot], slot + 1, slot + 1, profile.browser.name()).map_err(|e| e.to_string())?;
         drop(page);
         Command::new(exe)
             .arg(format!("--profile-directory={}", profile.directory))
@@ -167,9 +177,17 @@ pub struct Docked {
     style: i32,
     ex_style: i32,
     placement: WINDOWPLACEMENT,
+    original_region: Option<HRGN>,
+    shape: Option<(i32, i32, i32)>,
 }
 
 impl Docked {
+    fn child_style(style: i32) -> i32 {
+        let strip =
+            WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+        (style & !strip.0 as i32) | WS_CHILD.0 as i32
+    }
+
     pub fn attach(hwnd: HWND, host: HWND) -> windows::core::Result<Self> {
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_STYLE);
@@ -180,9 +198,7 @@ impl Docked {
             };
             GetWindowPlacement(hwnd, &mut placement)?;
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            let strip =
-                (WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX).0 as i32;
-            SetWindowLongW(hwnd, GWL_STYLE, (style & !strip) | WS_CHILD.0 as i32);
+            SetWindowLongW(hwnd, GWL_STYLE, Self::child_style(style));
             SetWindowLongW(
                 hwnd,
                 GWL_EXSTYLE,
@@ -206,12 +222,72 @@ impl Docked {
                 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            let previous = CreateRectRgn(0, 0, 0, 0);
+            let original_region = if GetWindowRgn(hwnd, previous) == RGN_ERROR {
+                let _ = DeleteObject(previous.into());
+                None
+            } else {
+                Some(previous)
+            };
             Ok(Self {
                 hwnd,
                 style,
                 ex_style,
                 placement,
+                original_region,
+                shape: None,
             })
+        }
+    }
+
+    pub fn ensure_parent(&self, host: HWND) -> windows::core::Result<bool> {
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_STYLE);
+            let child_style = Self::child_style(style);
+            let reparent = GetAncestor(self.hwnd, GA_PARENT) != host;
+            let restore = IsIconic(self.hwnd).as_bool() || IsZoomed(self.hwnd).as_bool();
+            if style == child_style && !reparent && !restore {
+                return Ok(false);
+            }
+            SetWindowLongW(self.hwnd, GWL_STYLE, child_style);
+            if reparent {
+                let result = SetParent(self.hwnd, Some(host));
+                if GetAncestor(self.hwnd, GA_PARENT) != host {
+                    return Err(result
+                        .err()
+                        .unwrap_or_else(windows::core::Error::from_thread));
+                }
+            }
+            if restore {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )?;
+            Ok(true)
+        }
+    }
+
+    pub fn round(&mut self, width: i32, height: i32, radius: i32) {
+        if self.shape == Some((width, height, radius)) {
+            return;
+        }
+        unsafe {
+            let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
+            if region.is_invalid() {
+                return;
+            }
+            if SetWindowRgn(self.hwnd, Some(region), true) != 0 {
+                self.shape = Some((width, height, radius));
+            } else {
+                let _ = DeleteObject(region.into());
+            }
         }
     }
 }
@@ -220,11 +296,20 @@ impl Drop for Docked {
     fn drop(&mut self) {
         unsafe {
             if !IsWindow(Some(self.hwnd)).as_bool() {
+                if let Some(region) = self.original_region.take() {
+                    let _ = DeleteObject(region.into());
+                }
                 return;
             }
             let _ = SetParent(self.hwnd, None);
             SetWindowLongW(self.hwnd, GWL_STYLE, self.style);
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.ex_style);
+            let region = self.original_region.take();
+            if SetWindowRgn(self.hwnd, region, true) == 0
+                && let Some(region) = region
+            {
+                let _ = DeleteObject(region.into());
+            }
             let _ = SetWindowPos(
                 self.hwnd,
                 None,
@@ -236,5 +321,21 @@ impl Drop for Docked {
             );
             let _ = SetWindowPlacement(self.hwnd, &self.placement);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docked_style_removes_top_level_chrome_without_changing_visibility() {
+        let chrome =
+            WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+        let preserved = WS_VISIBLE | WS_CLIPCHILDREN;
+        assert_eq!(
+            Docked::child_style((chrome | preserved).0 as i32),
+            (WS_CHILD | preserved).0 as i32
+        );
     }
 }
