@@ -197,6 +197,25 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
   assert.deepEqual(saved.profiles[0], { id: 1, name: 'Work', home: url });
   assert.deepEqual(errors, []);
 
+  const source = application.windows().find(page => page.url() === origin + '/second');
+  await source.evaluate(() => {
+    const link = document.createElement('a');
+    link.href = '/signin';
+    link.textContent = 'Open in new window';
+    document.body.append(link);
+  });
+  await source.getByRole('link', { name: 'Open in new window' }).click({ modifiers: ['Shift'] });
+  let detached;
+  for (let attempt = 0; attempt < 50 && !detached; attempt++) {
+    detached = application.windows().find(page => page.url() === origin + '/signin');
+    if (!detached) await delay(50);
+  }
+  assert.ok(detached, 'Shift-click should open a separate window');
+  await pane(1).getByRole('button', { name: 'Close tab', exact: true }).click();
+  await waitForGuest(window, application, 1, url);
+  assert.equal(detached.isClosed(), false, 'Shift-click window should survive closing its source tab');
+  await detached.close();
+
   await application.close();
   application = null;
   window = await launch();

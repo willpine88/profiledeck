@@ -98,11 +98,16 @@ function makeTab(profile, url = profile.home, select = true) {
   });
   wc.on('render-process-gone', () => { tab.error = 'The page closed unexpectedly.'; tab.loading = false; publish(); });
   restrictNavigation(wc, url => allowedNavigation(url) || url.startsWith(HOME + '?profile='));
-  wc.setWindowOpenHandler(({ url, disposition, postBody }) => {
+  wc.setWindowOpenHandler(({ url, disposition, features, postBody }) => {
     const target = webURL(url);
     if (postBody || disposition === 'new-window') {
       if (target || url === 'about:blank') {
-        return { action: 'allow', overrideBrowserWindowOptions: { parent: win, autoHideMenuBar: true, webPreferences } };
+        const detached = disposition === 'new-window' && !features && !postBody;
+        return {
+          action: 'allow',
+          outlivesOpener: detached,
+          overrideBrowserWindowOptions: { parent: detached ? undefined : win, autoHideMenuBar: true, webPreferences },
+        };
       }
     } else if (target) {
       makeTab(config.profiles.find(item => item.id === profile.id), target, disposition !== 'background-tab');
