@@ -54,6 +54,14 @@ function allowedNavigation(url) {
   return url === HOME || Boolean(webURL(url));
 }
 
+function restrictNavigation(contents, allows) {
+  for (const event of ['will-navigate', 'will-redirect']) {
+    contents.on(event, navigation => {
+      if (!allows(navigation.url)) navigation.preventDefault();
+    });
+  }
+}
+
 function navigate(tab, url) {
   tab.url = url;
   tab.error = '';
@@ -64,9 +72,8 @@ function navigate(tab, url) {
 
 function makeTab(profile, url = profile.home, select = true) {
   const browser = browsers.get(profile.id);
-  const view = new WebContentsView({
-    webPreferences: { session: profileSession(profile.id), sandbox: true, contextIsolation: true, nodeIntegration: false },
-  });
+  const webPreferences = { session: profileSession(profile.id), sandbox: true, contextIsolation: true, nodeIntegration: false };
+  const view = new WebContentsView({ webPreferences });
   const wc = view.webContents;
   const tab = { id: ++tabSequence, profileId: profile.id, view, url, loading: false, error: '' };
   browser.tabs.push(tab);
@@ -90,14 +97,21 @@ function makeTab(profile, url = profile.home, select = true) {
     publish();
   });
   wc.on('render-process-gone', () => { tab.error = 'The page closed unexpectedly.'; tab.loading = false; publish(); });
-  for (const event of ['will-navigate', 'will-redirect']) {
-    wc.on(event, (navigation, url) => {
-      if (!allowedNavigation(url) && !url.startsWith(HOME + '?profile=')) navigation.preventDefault();
-    });
-  }
-  wc.setWindowOpenHandler(({ url, disposition }) => {
-    if (webURL(url)) makeTab(config.profiles.find(item => item.id === profile.id), url, disposition !== 'background-tab');
+  restrictNavigation(wc, url => allowedNavigation(url) || url.startsWith(HOME + '?profile='));
+  wc.setWindowOpenHandler(({ url, disposition, postBody }) => {
+    const target = webURL(url);
+    if (postBody || disposition === 'new-window') {
+      if (target || url === 'about:blank') {
+        return { action: 'allow', overrideBrowserWindowOptions: { parent: win, autoHideMenuBar: true, webPreferences } };
+      }
+    } else if (target) {
+      makeTab(config.profiles.find(item => item.id === profile.id), target, disposition !== 'background-tab');
+    }
     return { action: 'deny' };
+  });
+  wc.on('did-create-window', popup => {
+    restrictNavigation(popup.webContents, url => url === 'about:blank' || Boolean(webURL(url)));
+    popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   });
   wc.on('focus', () => {
     if (!attached.has(view) || config.active === profile.id) return;

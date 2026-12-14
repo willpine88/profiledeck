@@ -49,11 +49,36 @@ async function waitForGuest(window, application, profile, url) {
   assert.fail('Profile ' + profile + ' did not attach a loaded view for ' + guestUrl);
 }
 
+async function inspectPopup(application, url, expression) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const result = await application.evaluate(async ({ BrowserWindow }, { url, expression }) => {
+      const popup = BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url && !win.webContents.isLoading());
+      if (!popup) return null;
+      try {
+        return await popup.webContents.executeJavaScript(expression);
+      } finally {
+        popup.close();
+      }
+    }, { url, expression });
+    if (result !== null) return result;
+    await delay(50);
+  }
+  assert.fail('No popup loaded ' + url);
+}
+
 test('desktop layouts, tabs, navigation, profile isolation and settings persistence', { timeout: 90000 }, async t => {
   const data = await mkdtemp(path.join(tmpdir(), 'profiledeck-e2e-'));
-  const server = createServer((request, response) => {
+  const server = createServer(async (request, response) => {
+    if (request.url === '/post') {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      response.end(request.method + ' ' + Buffer.concat(chunks).toString());
+      return;
+    }
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (request.url === '/second') response.end('<title>Second page</title><p>Second page</p>');
+    else if (request.url === '/signin') response.end('<title>Sign in</title>');
     else response.end(fixture);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -134,6 +159,23 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
   assert.deepEqual(await getGuest(application, 1, url, stores), ['Profile One', 'deckMarker=Profile-One']);
   assert.deepEqual(await getGuest(application, 2, url, stores), [null, '']);
   screenshot('session-isolation');
+
+  await getGuest(application, 1, url, 'void window.open("/signin", "signin", "width=450,height=350")');
+  assert.deepEqual(await inspectPopup(application, origin + '/signin', '[!!window.opener, ...' + stores + ']'),
+    [true, 'Profile One', 'deckMarker=Profile-One']);
+  await getGuest(application, 1, url, `(() => {
+    const form = document.createElement('form');
+    form.action = '/post';
+    form.method = 'post';
+    form.target = '_blank';
+    const input = document.createElement('input');
+    input.name = 'proof';
+    input.value = 'profile one';
+    form.append(input);
+    document.body.append(form);
+    form.submit();
+  })()`);
+  assert.equal(await inspectPopup(application, origin + '/post', 'document.body.innerText'), 'POST proof=profile+one');
 
   await visit(1, origin + '/second');
   await pane(1).getByRole('button', { name: 'Back', exact: true }).click();
