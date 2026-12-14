@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>ProfileDeck</title>
+  <link rel="stylesheet" href="deck.css">
+  <script src="renderer.js" defer></script>
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand"><span class="brand-icon" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span>ProfileDeck<small id="count"></small></span></div>
+    <div class="group"><span class="label">PROFILES</span><div id="profiles" class="controls" role="group" aria-label="Profiles"></div></div>
+    <div class="group layout-group"><span class="label">LAYOUT</span><div id="layouts" class="controls layouts" role="group" aria-label="Layouts"></div></div>
+    <div id="tools" class="controls tools"></div>
+  </header>
+  <main id="grid" aria-label="Browser panes"></main>
+  <footer><span><i></i> Independent sessions</span><span id="status"></span></footer>
+  <dialog id="search-dialog" aria-labelledby="search-heading">
+    <form id="search-form">
+      <header><h2 id="search-heading">Search active profile</h2><button type="button" class="cancel" aria-label="Close search">×</button></header>
+      <label for="query">Search the web with Bing</label>
+      <input type="search" id="query" placeholder="Enter a search term" required autofocus>
+      <div class="dialog-actions"><button class="primary">Search</button></div>
+    </form>
+  </dialog>
+  <dialog id="settings-dialog" aria-labelledby="settings-heading">
+    <form id="settings-form">
+      <header><h2 id="settings-heading">Profile settings</h2><button type="button" class="cancel" aria-label="Close settings">×</button></header>
+      <p>Set a display name and the page that opens in new tabs.</p>
+      <div id="settings-fields"></div>
+      <p id="settings-error" role="alert" hidden>Enter a name and a valid HTTP(S) address or profiledeck://home/ for every profile.</p>
+      <div class="dialog-actions"><button class="primary">Save settings</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

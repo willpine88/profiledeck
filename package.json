@@ -1,0 +1,26 @@
+{
+  "name": "profiledeck",
+  "productName": "ProfileDeck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A desktop dashboard for independent browser profiles",
+  "author": "ProfileDeck contributors",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/model.test.js",
+    "test:e2e": "node --test test/desktop.test.js",
+    "build:win": "electron-builder --win nsis",
+    "build:linux": "electron-builder --linux AppImage"
+  },
+  "devDependencies": {
+    "electron": "45.7.0",
+    "electron-builder": "26.18.0",
+    "playwright": "1.66.0"
+  },
+  "build": {
+    "appId": "dev.profiledeck.desktop",
+    "files": ["src/**", "package.json"],
+    "directories": { "output": "dist" }
+  }
+}

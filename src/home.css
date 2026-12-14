@@ -1,0 +1,16 @@
+:root { color-scheme: dark; font: 14px/1.5 "Segoe UI", system-ui, sans-serif; color: #eff4fd; --accent: #f5a764; background: #131a25; }
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 22px; background: radial-gradient(ellipse at 95% 0%, color-mix(in srgb, var(--accent) 14%, #111925), transparent 72%), #131a25; }
+main { width: min(100%, 330px); }
+.eyebrow { font-size: 10px; font-weight: 700; letter-spacing: .16em; color: var(--accent); }
+.dot { display: inline-block; width: 7px; height: 7px; margin-right: 3px; border-radius: 2px; background: var(--accent); }
+h1 { margin: 8px 0 2px; font-size: clamp(25px, 7vw, 40px); line-height: 1.1; letter-spacing: -.04em; }
+p { margin: 0; color: #b8c6d9; font-size: 13px; }
+.rule { width: 27px; height: 2px; margin: 16px 0; background: var(--accent); border-radius: 2px; }
+form { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: #202a39; border: 1px solid #3d4a60; border-radius: 7px; }
+form:focus-within { border-color: var(--accent); }
+svg { height: 16px; width: 16px; color: #aebed4; flex: none; }
+input { min-width: 0; width: 100%; font: inherit; font-size: 12px; color: inherit; background: transparent; border: 0; outline: 0; }
+input::placeholder { color: #b7c3d6; }
+.notes { display: flex; flex-wrap: wrap; gap: 5px 12px; margin-top: 13px; font-size: 10px; color: #a8b7cd; }
+b { color: var(--accent); }
