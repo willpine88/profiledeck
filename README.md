@@ -15,7 +15,12 @@ Choose a profile with its numbered pill, or click inside its pane. The orange bo
 
 ## Package
 
-Run `npm run build:win` on Windows to generate an NSIS installer under `dist/`. On Linux, `npm run build:linux` builds an AppImage. These are separate from the development launch; packaged applications do not need Node.js installed. The Windows installer is not signed or verified on Windows.
+Run `npm run build:win` to generate two Windows x64 executables under `dist/`:
+
+- **`ProfileDeck-Setup-<version>-x64.exe`** installs ProfileDeck.
+- **`ProfileDeck-Portable-<version>-x64.exe`** runs ProfileDeck without installation. Browser profiles still persist in the user's application data.
+
+Build on Windows, or on Linux with Wine that supports running 32-bit Windows programs (used by the NSIS installer builder). The executables are unsigned. Packaged applications do not need Node.js installed. On Linux, `npm run build:linux` builds an AppImage.
 
 ## Runtime and Native Shell research
 
