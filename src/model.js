@@ -33,7 +33,8 @@ function addressURL(input) {
   const url = webURL(value);
   if (url) return url;
   if (/^(?:localhost|(?:[\p{L}\p{N}\p{M}-]+\.)+[\p{L}\p{N}\p{M}-]+)(?::\d+)?(?:[/?#]\S*)?$/iu.test(value)) {
-    return webURL((/^localhost(?=[:/?#]|$)/i.test(value) ? 'http://' : 'https://') + value);
+    const inferred = webURL((/^localhost(?=[:/?#]|$)/i.test(value) ? 'http://' : 'https://') + value);
+    return inferred || searchURL(value);
   }
   if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
   return searchURL(value);
