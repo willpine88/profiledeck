@@ -68,6 +68,11 @@ function popupTitle(url, pageTitle = '') {
   return title ? origin + ' — ' + title : origin;
 }
 
+function openProfileTab(profileId, url, disposition) {
+  const profile = config.profiles.find(item => item.id === profileId);
+  makeTab(profile, url, disposition !== 'background-tab');
+}
+
 function navigate(tab, url) {
   tab.url = url;
   tab.error = '';
@@ -121,14 +126,30 @@ function makeTab(profile, url = profile.home, select = true) {
         };
       }
     } else if (target) {
-      makeTab(config.profiles.find(item => item.id === profile.id), target, disposition !== 'background-tab');
+      openProfileTab(profile.id, target, disposition);
     }
     return { action: 'deny' };
   });
   wc.on('did-create-window', popup => {
     const contents = popup.webContents;
     restrictNavigation(contents, url => url === 'about:blank' || Boolean(webURL(url)));
-    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.setWindowOpenHandler(({ url, disposition, postBody }) => {
+      const target = webURL(url);
+      if (!postBody && target && ['foreground-tab', 'background-tab'].includes(disposition)) {
+        if (disposition === 'foreground-tab' || !win) {
+          config.active = profile.id;
+          saveConfig();
+          if (!win) createWindow();
+          else {
+            ensureVisible();
+            if (win.isMinimized()) win.restore();
+            win.focus();
+          }
+        }
+        openProfileTab(profile.id, target, disposition);
+      }
+      return { action: 'deny' };
+    });
     contents.on('did-navigate', (_event, url) => popup.setTitle(popupTitle(url, contents.getTitle())));
     popup.on('page-title-updated', (event, title) => {
       event.preventDefault();

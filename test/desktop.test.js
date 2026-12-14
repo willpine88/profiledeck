@@ -29,7 +29,8 @@ function screenshot(name) {
 
 async function getGuest(application, profile, url, expression, userGesture = false) {
   return application.evaluate(({ BrowserWindow }, { profile, url, expression, userGesture }) => {
-    const page = BrowserWindow.getAllWindows()[0].contentView.children.map(view => view.webContents).find(wc =>
+    const deck = BrowserWindow.getAllWindows().find(win => win.webContents.getURL().endsWith('/src/index.html'));
+    const page = deck?.contentView.children.map(view => view.webContents).find(wc =>
       wc?.getURL() === url && wc.session.storagePath?.endsWith('profile-' + profile) && !wc.isLoadingMainFrame());
     return page?.executeJavaScript(expression, userGesture);
   }, { profile, url, expression, userGesture });
@@ -67,6 +68,15 @@ async function inspectPopup(application, url, expression) {
   assert.fail('No popup loaded ' + url);
 }
 
+async function findPage(application, url) {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const page = application.windows().find(page => page.url() === url);
+    if (page) return page;
+    await delay(50);
+  }
+  assert.fail('No Electron page loaded ' + url);
+}
+
 test('desktop layouts, tabs, navigation, profile isolation and settings persistence', { timeout: 90000 }, async t => {
   const data = await mkdtemp(path.join(tmpdir(), 'profiledeck-e2e-'));
   const server = createServer(async (request, response) => {
@@ -79,7 +89,9 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
     }
     response.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (request.url === '/second') response.end('<title>Second page</title><p>Second page</p>');
-    else if (request.url === '/signin') response.end('<title>Sign in</title>');
+    else if (request.url === '/signin') response.end('<title>Sign in</title>' +
+      '<a href="/popup-background" target="_blank">Open background tab</a> ' +
+      '<a href="/popup-foreground" target="_blank">Open foreground tab</a>');
     else response.end(fixture);
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -178,6 +190,22 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
   })()`, true);
   assert.equal((await inspectPopup(application, origin + '/post', 'document.body.innerText')).value, 'POST proof=profile+one');
 
+  await getGuest(application, 1, url, 'void window.open("/signin", "signin", "width=450,height=350")', true);
+  const links = await findPage(application, origin + '/signin');
+  await links.getByRole('link', { name: 'Open background tab' }).click({
+    modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'],
+  });
+  await window.waitForFunction(({ url, target }) => window.deck.get().then(({ browsers }) => {
+    const { tabs, activeTab } = browsers[1];
+    return tabs.some(tab => tab.url === target && tab.id !== activeTab) && tabs.some(tab => tab.url === url && tab.id === activeTab);
+  }), { url, target: origin + '/popup-background' });
+  await links.getByRole('link', { name: 'Open foreground tab' }).click();
+  await waitForGuest(window, application, 1, origin + '/popup-foreground');
+  await links.close();
+  await pane(1).getByRole('button', { name: 'Close tab', exact: true }).last().click();
+  await pane(1).getByRole('button', { name: 'Close tab', exact: true }).last().click();
+  await waitForGuest(window, application, 1, url);
+
   await visit(1, origin + '/second');
   await pane(1).getByRole('button', { name: 'Back', exact: true }).click();
   await waitForGuest(window, application, 1, url);
@@ -206,12 +234,7 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
     document.body.append(link);
   });
   await source.getByRole('link', { name: 'Open in new window' }).click({ modifiers: ['Shift'] });
-  let detached;
-  for (let attempt = 0; attempt < 50 && !detached; attempt++) {
-    detached = application.windows().find(page => page.url() === origin + '/signin');
-    if (!detached) await delay(50);
-  }
-  assert.ok(detached, 'Shift-click should open a separate window');
+  const detached = await findPage(application, origin + '/signin');
   await pane(1).getByRole('button', { name: 'Close tab', exact: true }).click();
   await waitForGuest(window, application, 1, url);
   assert.equal(detached.isClosed(), false, 'Shift-click window should survive closing its source tab');
