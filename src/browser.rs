@@ -11,8 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::{Foundation::*, Graphics::Gdi::*, System::Threading::*, UI::WindowsAndMessaging::*},
-    core::BOOL,
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{Com::StructuredStorage::*, Threading::*},
+        UI::{Shell::PropertiesSystem::*, WindowsAndMessaging::*},
+    },
+    core::{BOOL, GUID},
 };
 
 fn executable(browser: Browser) -> Option<PathBuf> {
@@ -104,14 +109,9 @@ impl Pending {
         }
         unsafe extern "system" fn inspect(hwnd: HWND, data: LPARAM) -> BOOL {
             let find = unsafe { &mut *(data.0 as *mut Match<'_>) };
-            let mut class = [0; 64];
             let mut title = [0; 256];
             unsafe {
-                if !IsWindowVisible(hwnd).as_bool() {
-                    return true.into();
-                }
-                let n = GetClassNameW(hwnd, &mut class);
-                if String::from_utf16_lossy(&class[..n as usize]) != "Chrome_WidgetWin_1" {
+                if !IsWindowVisible(hwnd).as_bool() || !is_browser_window(hwnd) {
                     return true.into();
                 }
                 let n = GetWindowTextW(hwnd, &mut title);
@@ -140,11 +140,54 @@ impl Drop for Pending {
     }
 }
 
-unsafe fn process_matches(hwnd: HWND, browser: Browser) -> bool {
+pub fn process_id(hwnd: HWND) -> u32 {
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
+    pid
+}
+
+pub fn process_exited(pid: u32) -> bool {
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(process) => {
+                let mut code = 0;
+                let result = GetExitCodeProcess(process, &mut code).is_ok();
+                let _ = CloseHandle(process);
+                result && code != STILL_ACTIVE.0 as u32
+            }
+            Err(error) => {
+                error.code() == windows::core::HRESULT::from_win32(ERROR_INVALID_PARAMETER.0)
+            }
+        }
+    }
+}
+
+pub fn is_browser_window(hwnd: HWND) -> bool {
+    let mut class = [0; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) };
+    String::from_utf16_lossy(&class[..n as usize]) == "Chrome_WidgetWin_1"
+}
+
+pub fn profile_app_id(hwnd: HWND) -> Option<String> {
+    const APP_ID: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+        pid: 5,
+    };
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let mut value = store.GetValue(&APP_ID).ok()?;
+        let mut text = [0; 512];
+        let result = PropVariantToString(&value, &mut text);
+        let _ = PropVariantClear(&mut value);
+        let len = text.iter().position(|&c| c == 0)?;
+        (result.is_ok() && len != 0).then(|| String::from_utf16_lossy(&text[..len]))
+    }
+}
+
+pub fn process_matches(hwnd: HWND, browser: Browser) -> bool {
+    let pid = process_id(hwnd);
     let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
     else {
         return false;
@@ -174,6 +217,8 @@ unsafe fn process_matches(hwnd: HWND, browser: Browser) -> bool {
 
 pub struct Docked {
     pub hwnd: HWND,
+    pub pid: u32,
+    owner: HWND,
     style: i32,
     ex_style: i32,
     placement: WINDOWPLACEMENT,
@@ -182,46 +227,27 @@ pub struct Docked {
 }
 
 impl Docked {
-    fn child_style(style: i32) -> i32 {
+    fn popup_style(style: i32) -> i32 {
         let strip =
-            WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
-        (style & !strip.0 as i32) | WS_CHILD.0 as i32
+            WS_CHILD | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
+        (style & !strip.0 as i32) | WS_POPUP.0 as i32
+    }
+
+    fn tool_style(style: i32) -> i32 {
+        (style & !WS_EX_APPWINDOW.0 as i32) | WS_EX_TOOLWINDOW.0 as i32
     }
 
     pub fn attach(hwnd: HWND, host: HWND) -> windows::core::Result<Self> {
         unsafe {
             let style = GetWindowLongW(hwnd, GWL_STYLE);
             let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+            let pid = process_id(hwnd);
             let mut placement = WINDOWPLACEMENT {
                 length: size_of::<WINDOWPLACEMENT>() as u32,
                 ..Default::default()
             };
             GetWindowPlacement(hwnd, &mut placement)?;
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            SetWindowLongW(hwnd, GWL_STYLE, Self::child_style(style));
-            SetWindowLongW(
-                hwnd,
-                GWL_EXSTYLE,
-                ex_style & !(WS_EX_APPWINDOW | WS_EX_NOPARENTNOTIFY).0 as i32,
-            );
-            let result = SetParent(hwnd, Some(host));
-            if GetParent(hwnd).ok() != Some(host) {
-                SetWindowLongW(hwnd, GWL_STYLE, style);
-                SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style);
-                let _ = SetWindowPlacement(hwnd, &placement);
-                return Err(result
-                    .err()
-                    .unwrap_or_else(windows::core::Error::from_thread));
-            }
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
             let previous = CreateRectRgn(0, 0, 0, 0);
             let original_region = if GetWindowRgn(hwnd, previous) == RGN_ERROR {
                 let _ = DeleteObject(previous.into());
@@ -229,33 +255,47 @@ impl Docked {
             } else {
                 Some(previous)
             };
-            Ok(Self {
+            let window = Self {
                 hwnd,
+                pid,
+                owner,
                 style,
                 ex_style,
                 placement,
                 original_region,
                 shape: None,
-            })
+            };
+            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            window.ensure_owner(host)?;
+            Ok(window)
         }
     }
 
-    pub fn ensure_parent(&self, host: HWND) -> windows::core::Result<bool> {
+    pub fn is_live(&self) -> bool {
+        self.pid != 0 && process_id(self.hwnd) == self.pid
+    }
+
+    pub fn ensure_owner(&self, host: HWND) -> windows::core::Result<bool> {
         unsafe {
             let style = GetWindowLongW(self.hwnd, GWL_STYLE);
-            let child_style = Self::child_style(style);
-            let reparent = GetAncestor(self.hwnd, GA_PARENT) != host;
-            let restore = IsIconic(self.hwnd).as_bool() || IsZoomed(self.hwnd).as_bool();
-            if style == child_style && !reparent && !restore {
+            let ex_style = GetWindowLongW(self.hwnd, GWL_EXSTYLE);
+            let popup = Self::popup_style(style);
+            let tool = Self::tool_style(ex_style);
+            let reowner = GetWindow(self.hwnd, GW_OWNER).ok() != Some(host);
+            let restore = !IsIconic(host).as_bool()
+                && (IsIconic(self.hwnd).as_bool() || IsZoomed(self.hwnd).as_bool());
+            if style == popup && ex_style == tool && !reowner && !restore {
                 return Ok(false);
             }
-            SetWindowLongW(self.hwnd, GWL_STYLE, child_style);
-            if reparent {
-                let result = SetParent(self.hwnd, Some(host));
-                if GetAncestor(self.hwnd, GA_PARENT) != host {
-                    return Err(result
-                        .err()
-                        .unwrap_or_else(windows::core::Error::from_thread));
+            SetWindowLongW(self.hwnd, GWL_STYLE, popup);
+            SetWindowLongW(self.hwnd, GWL_EXSTYLE, tool);
+            if reowner {
+                SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, host.0 as isize);
+                if GetWindow(self.hwnd, GW_OWNER).ok() != Some(host) {
+                    return Err(windows::core::Error::from_thread());
                 }
             }
             if restore {
@@ -268,7 +308,12 @@ impl Docked {
                 0,
                 0,
                 0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_FRAMECHANGED
+                    | SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOOWNERZORDER
+                    | SWP_NOACTIVATE,
             )?;
             Ok(true)
         }
@@ -295,13 +340,14 @@ impl Docked {
 impl Drop for Docked {
     fn drop(&mut self) {
         unsafe {
-            if !IsWindow(Some(self.hwnd)).as_bool() {
+            if !self.is_live() {
                 if let Some(region) = self.original_region.take() {
                     let _ = DeleteObject(region.into());
                 }
                 return;
             }
-            let _ = SetParent(self.hwnd, None);
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+            SetWindowLongPtrW(self.hwnd, GWLP_HWNDPARENT, self.owner.0 as isize);
             SetWindowLongW(self.hwnd, GWL_STYLE, self.style);
             SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.ex_style);
             let region = self.original_region.take();
@@ -320,6 +366,9 @@ impl Drop for Docked {
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
             let _ = SetWindowPlacement(self.hwnd, &self.placement);
+            if self.style & WS_VISIBLE.0 as i32 != 0 && !IsWindowVisible(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
         }
     }
 }
@@ -329,13 +378,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn docked_style_removes_top_level_chrome_without_changing_visibility() {
+    fn docked_style_preserves_top_level_input_without_adding_taskbar_buttons() {
         let chrome =
             WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU;
         let preserved = WS_VISIBLE | WS_CLIPCHILDREN;
         assert_eq!(
-            Docked::child_style((chrome | preserved).0 as i32),
-            (WS_CHILD | preserved).0 as i32
+            Docked::popup_style((WS_CHILD | chrome | preserved).0 as i32),
+            (WS_POPUP | preserved).0 as i32
+        );
+        assert_eq!(
+            Docked::tool_style((WS_EX_APPWINDOW | WS_EX_LAYERED).0 as i32),
+            (WS_EX_TOOLWINDOW | WS_EX_LAYERED).0 as i32
         );
     }
 }

@@ -1,7 +1,7 @@
 use crate::{
     browser::{self, Docked, Pending},
     profiles::{self, Browser, Profile},
-    toolbar, update,
+    toolbar, update, window_events,
 };
 use nsh_core::element::{Appearance, Root};
 use nsh_platform_windows::{AppOptions, AppView, set_ui_sets};
@@ -24,7 +24,7 @@ use windows::{
             Ole::{OleInitialize, OleUninitialize},
             Threading::*,
         },
-        UI::{HiDpi::*, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+        UI::{HiDpi::*, WindowsAndMessaging::*},
     },
     core::{HSTRING, PCWSTR, w},
 };
@@ -46,7 +46,7 @@ pub struct Snapshot {
 
 pub enum Action {
     Activate(usize),
-    Focus(usize),
+    PaneHeader(usize),
     Layout(usize),
     Pick,
     Add,
@@ -62,7 +62,16 @@ struct Slot {
 
 enum Window {
     Pending(Pending),
-    Docked(Docked),
+    Docked(BrowserWindows),
+}
+
+struct BrowserWindows {
+    windows: Vec<Docked>,
+    app_id: Option<String>,
+    last_pid: u32,
+    last_window: HWND,
+    closed: Option<u32>,
+    restart_at: Option<Instant>,
 }
 
 enum UpdateEvent {
@@ -108,6 +117,7 @@ struct Desktop {
     next_check: Instant,
     clean_backup_at: Option<Instant>,
     panes: Vec<(usize, RECT)>,
+    _hooks: Option<window_events::Hooks>,
 }
 
 thread_local! {
@@ -139,6 +149,7 @@ impl Desktop {
             next_check: Instant::now(),
             clean_backup_at: Some(Instant::now() + Duration::from_secs(1)),
             panes: Vec::new(),
+            _hooks: None,
         };
         app.refresh_profiles();
         app
@@ -171,17 +182,21 @@ impl Desktop {
 
     fn actions(&mut self, hwnd: HWND) {
         let actions = std::mem::take(&mut *self.link.queue.lock().unwrap());
+        let mut focus = None;
         for action in actions {
             match action {
-                Action::Activate(index) => self.snapshot.active = index,
-                Action::Focus(index) => {
+                Action::Activate(index) | Action::PaneHeader(index) => {
                     self.snapshot.active = index;
+                    focus = None;
                     if let Some(Slot {
-                        window: Window::Docked(window),
+                        window: Window::Docked(windows),
                         ..
-                    }) = &self.slots[index]
+                    }) = &mut self.slots[index]
                     {
-                        let _ = unsafe { SetFocus(Some(window.hwnd)) };
+                        if matches!(action, Action::PaneHeader(_)) {
+                            windows.windows.rotate_right(1);
+                        }
+                        focus = windows.windows.last().map(|window| window.hwnd);
                     }
                 }
                 Action::Layout(count) => self.snapshot.layout = count,
@@ -221,6 +236,9 @@ impl Desktop {
         }
         self.publish();
         self.reflow(hwnd);
+        if let Some(window) = focus {
+            let _ = unsafe { SetForegroundWindow(window) };
+        }
     }
 
     fn pick(&mut self, hwnd: HWND) -> bool {
@@ -343,7 +361,14 @@ impl Desktop {
                                     entry.profile.browser.name(),
                                     entry.profile.name
                                 );
-                                entry.window = Window::Docked(window);
+                                entry.window = Window::Docked(BrowserWindows {
+                                    app_id: browser::profile_app_id(browser),
+                                    last_pid: window.pid,
+                                    last_window: window.hwnd,
+                                    windows: vec![window],
+                                    closed: None,
+                                    restart_at: None,
+                                });
                             }
                             Err(err) => {
                                 self.snapshot.status =
@@ -361,36 +386,63 @@ impl Desktop {
                         reflow = true;
                     }
                 }
-                Window::Docked(window) if !unsafe { IsWindow(Some(window.hwnd)).as_bool() } => {
-                    *slot = None;
-                    reflow = true;
-                }
-                Window::Docked(window) => match window.ensure_parent(hwnd) {
-                    Ok(repaired) => reflow |= repaired,
-                    Err(error) => {
-                        self.snapshot.status =
-                            format!("Could not restore the docked browser: {error}");
-                        *slot = None;
-                        reflow = true;
-                    }
-                },
+                Window::Docked(_) => (),
             }
         }
-        let mut gui = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetForegroundWindow() == hwnd && GetGUIThreadInfo(0, &mut gui).is_ok() } {
+        reflow |= self.capture_windows(hwnd);
+        for (index, entry) in self.slots.iter_mut().enumerate() {
+            if let Some(Slot { profile, window }) = entry
+                && let Window::Docked(windows) = window
+            {
+                let original = windows.windows.len();
+                windows.windows.retain(|window| {
+                    if !window.is_live() {
+                        return false;
+                    }
+                    match window.ensure_owner(hwnd) {
+                        Ok(repaired) => reflow |= repaired,
+                        Err(error) => {
+                            self.snapshot.status =
+                                format!("Could not restore the docked browser: {error}");
+                            return false;
+                        }
+                    }
+                    true
+                });
+                reflow |= original != windows.windows.len();
+                if windows.windows.is_empty() {
+                    let closed = *windows.closed.get_or_insert_with(window_events::now);
+                    if windows.restart_at.is_some_and(|at| Instant::now() >= at) {
+                        match Pending::launch(profile, index) {
+                            Ok(pending) => *window = Window::Pending(pending),
+                            Err(error) => {
+                                self.snapshot.status =
+                                    format!("Could not reopen the browser profile: {error}");
+                                *entry = None;
+                            }
+                        }
+                        reflow = true;
+                    } else if window_events::now().wrapping_sub(closed) > 10_000 {
+                        *entry = None;
+                        reflow = true;
+                    }
+                } else if let Some(current) = windows.windows.last() {
+                    windows.last_window = current.hwnd;
+                }
+            }
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != hwnd {
             for (index, slot) in self.slots.iter().enumerate() {
                 if let Some(Slot {
-                    window: Window::Docked(window),
+                    window: Window::Docked(windows),
                     ..
                 }) = slot
                     && self.panes.iter().any(|(visible, _)| *visible == index)
-                    && unsafe {
-                        window.hwnd == gui.hwndFocus
-                            || IsChild(window.hwnd, gui.hwndFocus).as_bool()
-                    }
+                    && windows
+                        .windows
+                        .last()
+                        .is_some_and(|window| window.hwnd == foreground)
                     && self.snapshot.active != index
                 {
                     self.snapshot.active = index;
@@ -443,6 +495,80 @@ impl Desktop {
         }
     }
 
+    fn capture_windows(&mut self, hwnd: HWND) -> bool {
+        let mut changed = false;
+        for event in window_events::take_shown() {
+            let new = event.hwnd;
+            if unsafe {
+                !IsWindowVisible(new).as_bool()
+                    || GetWindowLongW(new, GWL_STYLE) & WS_CHILD.0 as i32 != 0
+                    || GetWindow(new, GW_OWNER).is_ok()
+            } {
+                continue;
+            }
+            let pid = browser::process_id(new);
+            let app_id = browser::profile_app_id(new);
+            let mut matches = self
+                .slots
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    let Some(Slot {
+                        profile,
+                        window: Window::Docked(windows),
+                    }) = entry
+                    else {
+                        return None;
+                    };
+                    let spawned = windows.windows.last().is_some_and(|window| {
+                        Some(window.hwnd) == event.source
+                            && window.pid == pid
+                            && (app_id.is_none()
+                                || windows.app_id.is_none()
+                                || app_id == windows.app_id)
+                    });
+                    let restarting = pid != windows.last_pid
+                        && windows.closed.is_none_or(|closed| {
+                            event.created.wrapping_sub(closed) <= 10_000
+                                || closed.wrapping_sub(event.created) <= 2_000
+                        })
+                        && windows.windows.iter().all(|window| !window.is_live())
+                        && browser::process_exited(windows.last_pid);
+                    if !(spawned || restarting) || !browser::process_matches(new, profile.browser) {
+                        return None;
+                    }
+                    let exact_profile = windows.app_id.is_some() && windows.app_id == app_id;
+                    if restarting && !exact_profile && event.source == Some(windows.last_window) {
+                        windows
+                            .restart_at
+                            .get_or_insert_with(|| Instant::now() + Duration::from_secs(2));
+                    }
+                    (spawned || exact_profile).then_some((index, windows))
+                });
+            if let Some((index, windows)) = matches.next()
+                && matches.next().is_none()
+            {
+                let foreground = unsafe { GetForegroundWindow() } == new;
+                if let Ok(window) = Docked::attach(new, hwnd) {
+                    windows.last_pid = window.pid;
+                    windows.last_window = window.hwnd;
+                    windows.windows.push(window);
+                    windows.closed = None;
+                    windows.restart_at = None;
+                    if foreground {
+                        self.snapshot.active = index;
+                    }
+                    self.reflow(hwnd);
+                    if foreground {
+                        let _ = unsafe { SetForegroundWindow(new) };
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     fn reflow(&mut self, hwnd: HWND) {
         let mut client = RECT::default();
         if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
@@ -457,17 +583,17 @@ impl Desktop {
         } else {
             toolbar::HEIGHT
         });
-        let mut changes = Vec::with_capacity(7);
+        let mut toolbar_changes = Vec::with_capacity(1);
         if let Some(toolbar) = &self.toolbar {
             queue_position(
-                hwnd,
+                Some(hwnd),
                 toolbar.hwnd(),
                 Some(RECT {
                     right: client.right,
                     bottom: top,
                     ..Default::default()
                 }),
-                &mut changes,
+                &mut toolbar_changes,
             );
         }
         self.panes = layout(
@@ -478,39 +604,56 @@ impl Desktop {
             top,
             dp(8),
         );
+        let mut changes = Vec::with_capacity(6);
         let mut browser_bounds = [None; 6];
+        let mut origin = POINT::default();
+        let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
+        let showing = unsafe { !IsIconic(hwnd).as_bool() };
         for (slot, entry) in self.slots.iter().enumerate() {
             if let Some(Slot {
-                window: Window::Docked(window),
+                window: Window::Docked(windows),
                 ..
             }) = entry
             {
-                let bounds =
-                    self.panes
-                        .iter()
-                        .find(|(visible, _)| *visible == slot)
-                        .map(|(_, rect)| {
-                            let border = dp(PANE_BORDER);
-                            RECT {
-                                left: rect.left + border,
-                                top: rect.top + dp(PANE_HEADER),
-                                right: (rect.right - border).max(rect.left + border + 1),
-                                bottom: (rect.bottom - border).max(rect.top + dp(PANE_HEADER) + 1),
-                            }
-                        });
-                queue_position(hwnd, window.hwnd, bounds, &mut changes);
+                let bounds = showing
+                    .then(|| {
+                        self.panes
+                            .iter()
+                            .find(|(visible, _)| *visible == slot)
+                            .map(|(_, rect)| {
+                                let border = dp(PANE_BORDER);
+                                RECT {
+                                    left: origin.x + rect.left + border,
+                                    top: origin.y + rect.top + dp(PANE_HEADER),
+                                    right: origin.x
+                                        + (rect.right - border).max(rect.left + border + 1),
+                                    bottom: origin.y
+                                        + (rect.bottom - border)
+                                            .max(rect.top + dp(PANE_HEADER) + 1),
+                                }
+                            })
+                    })
+                    .flatten();
+                if let Some((current, hidden)) = windows.windows.split_last() {
+                    for window in hidden {
+                        queue_position(None, window.hwnd, None, &mut changes);
+                    }
+                    queue_position(None, current.hwnd, bounds, &mut changes);
+                }
                 browser_bounds[slot] = bounds;
             }
         }
+        position_children(&toolbar_changes);
         position_children(&changes);
         for (slot, bounds) in self.slots.iter_mut().zip(browser_bounds) {
             if let (
                 Some(Slot {
-                    window: Window::Docked(window),
+                    window: Window::Docked(windows),
                     ..
                 }),
                 Some(bounds),
             ) = (slot, bounds)
+                && let Some(window) = windows.windows.last_mut()
             {
                 window.round(
                     bounds.right - bounds.left,
@@ -530,8 +673,13 @@ fn scale_for(hwnd: HWND) -> impl Fn(i32) -> i32 {
 
 struct ChildPosition(HWND, RECT, SET_WINDOW_POS_FLAGS);
 
-fn queue_position(host: HWND, child: HWND, bounds: Option<RECT>, changes: &mut Vec<ChildPosition>) {
-    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+fn queue_position(
+    host: Option<HWND>,
+    child: HWND,
+    bounds: Option<RECT>,
+    changes: &mut Vec<ChildPosition>,
+) {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     unsafe {
         let visible = GetWindowLongW(child, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
         if let Some(bounds) = bounds {
@@ -547,7 +695,9 @@ fn queue_position(host: HWND, child: HWND, bounds: Option<RECT>, changes: &mut V
                         y: current.bottom,
                     },
                 ];
-                MapWindowPoints(None, Some(host), &mut corners);
+                if host.is_some() {
+                    MapWindowPoints(None, host, &mut corners);
+                }
                 if (corners[0].x, corners[0].y, corners[1].x, corners[1].y)
                     == (bounds.left, bounds.top, bounds.right, bounds.bottom)
                 {
@@ -806,12 +956,33 @@ fn paint_deck(dc: HDC, dirty: &RECT, client: RECT, dp: impl Fn(i32) -> i32, app:
                     )
                 },
             );
+            let count = match &app.slots[slot] {
+                Some(Slot {
+                    window: Window::Docked(windows),
+                    ..
+                }) => windows.windows.len(),
+                _ => 0,
+            };
+            if count > 1 {
+                draw_text(
+                    dc,
+                    &format!("{count} windows  ›"),
+                    RECT {
+                        left: inset.right - dp(80),
+                        right: inset.right - dp(8),
+                        top: inset.top,
+                        bottom: rect.top + dp(PANE_HEADER),
+                    },
+                    accent,
+                    DT_RIGHT,
+                );
+            }
             draw_text(
                 dc,
                 &name,
                 RECT {
                     left: inset.left + dp(22),
-                    right: inset.right - dp(8),
+                    right: inset.right - dp(if count > 1 { 82 } else { 8 }),
                     top: inset.top,
                     bottom: rect.top + dp(PANE_HEADER),
                 },
@@ -824,6 +995,10 @@ fn paint_deck(dc: HDC, dirty: &RECT, client: RECT, dp: impl Fn(i32) -> i32, app:
                     window: Window::Pending(_),
                     ..
                 }) => "Opening browser…",
+                Some(Slot {
+                    window: Window::Docked(windows),
+                    ..
+                }) if windows.windows.is_empty() => "Waiting for browser to reopen…",
                 _ => continue,
             };
             draw_text(
@@ -937,14 +1112,13 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_ERASEBKGND => LRESULT(1),
-        APP_MESSAGE | WM_SIZE | WM_TIMER => {
+        APP_MESSAGE | WM_TIMER => {
             DESKTOP.with(|desktop| {
                 if let Ok(mut desktop) = desktop.try_borrow_mut()
                     && let Some(app) = desktop.as_mut()
                 {
                     match message {
                         APP_MESSAGE => app.actions(hwnd),
-                        WM_SIZE => app.reflow(hwnd),
                         WM_TIMER if wparam.0 == TIMER => app.tick(hwnd),
                         _ => (),
                     }
@@ -952,21 +1126,36 @@ unsafe extern "system" fn window_proc(
             });
             LRESULT(0)
         }
-        WM_LBUTTONDOWN | WM_PARENTNOTIFY => {
-            if message == WM_LBUTTONDOWN || wparam.0 as u16 as u32 == WM_LBUTTONDOWN {
-                let x = lparam.0 as i16 as i32;
-                let y = (lparam.0 >> 16) as i16 as i32;
+        WM_WINDOWPOSCHANGED => {
+            let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+            let change = unsafe { &*(lparam.0 as *const WINDOWPOS) };
+            if !change.flags.contains(SWP_NOMOVE | SWP_NOSIZE) {
                 DESKTOP.with(|desktop| {
-                    if let Ok(desktop) = desktop.try_borrow()
-                        && let Some(app) = desktop.as_ref()
-                        && let Some((index, _)) = app.panes.iter().find(|(_, rect)| {
-                            x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
-                        })
+                    if let Ok(mut desktop) = desktop.try_borrow_mut()
+                        && let Some(app) = desktop.as_mut()
                     {
-                        send(hwnd.0 as isize, &app.link, Action::Focus(*index));
+                        app.reflow(hwnd);
                     }
                 });
             }
+            result
+        }
+        WM_LBUTTONDOWN => {
+            let x = lparam.0 as i16 as i32;
+            let y = (lparam.0 >> 16) as i16 as i32;
+            DESKTOP.with(|desktop| {
+                if let Ok(desktop) = desktop.try_borrow()
+                    && let Some(app) = desktop.as_ref()
+                    && let Some((index, _)) = app.panes.iter().find(|(_, rect)| {
+                        x >= rect.left
+                            && x < rect.right
+                            && y >= rect.top
+                            && y < rect.top + scale_for(hwnd)(PANE_HEADER)
+                    })
+                {
+                    send(hwnd.0 as isize, &app.link, Action::PaneHeader(*index));
+                }
+            });
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_PAINT => {
@@ -1066,6 +1255,12 @@ fn open() -> windows::core::Result<()> {
         );
         set_ui_sets(vec![nsh_base::registry()]);
         let mut app = Desktop::new();
+        match window_events::Hooks::install() {
+            Ok(hooks) => app._hooks = Some(hooks),
+            Err(error) => {
+                app.snapshot.status = format!("New browser window tracking unavailable: {error}")
+            }
+        }
         app.publish();
         let toolbar = AppView::new(
             Some(hwnd),
