@@ -244,13 +244,12 @@ impl Desktop {
             Ok(pending) => {
                 self.snapshot.status =
                     format!("Opening {} · {}…", profile.browser.name(), profile.name);
-                self.slots[self.snapshot.active] = Some(Slot {
+                let replaced = self.slots[self.snapshot.active].replace(Slot {
                     profile,
                     window: Window::Pending(pending),
                 });
-                let filled = self.slots.iter().filter(|s| s.is_some()).count();
-                if filled > self.snapshot.layout {
-                    self.snapshot.layout = [1, 2, 4, 6].into_iter().find(|&n| n >= filled).unwrap();
+                if replaced.is_none() {
+                    self.snapshot.layout = expanded_layout(self.snapshot.layout, &self.slots);
                 }
                 true
             }
@@ -474,6 +473,14 @@ impl Desktop {
         }
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
+}
+
+fn expanded_layout<T>(current: usize, slots: &[Option<T>; 6]) -> usize {
+    let required = slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+    [1, 2, 4, 6]
+        .into_iter()
+        .find(|&count| count >= current.max(required))
+        .unwrap()
 }
 
 fn layout(
@@ -849,6 +856,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adding_to_a_sparse_layout_keeps_occupied_slots_visible() {
+        let slots = [Some(()), None, None, None, None, Some(())];
+        let count = expanded_layout(1, &slots);
+        assert_eq!(count, 6);
+        assert!(
+            layout(count, 0, 999, 701, 76, 8)
+                .iter()
+                .any(|&(slot, _)| slot == 5)
+        );
+        let slots = [Some(()), Some(()), None, None, None, None];
+        assert_eq!(expanded_layout(1, &slots), 2);
+        assert_eq!(expanded_layout(4, &slots), 4);
+    }
 
     #[test]
     fn layouts_tile_without_overlapping_and_keep_active_visible() {
