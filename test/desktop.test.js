@@ -27,12 +27,12 @@ function screenshot(name) {
   execFileSync('import', ['-window', id, '-frame', path.join(screenshotDir, name + '.png')]);
 }
 
-async function getGuest(application, profile, url, expression) {
-  return application.evaluate(({ BrowserWindow }, { profile, url, expression }) => {
+async function getGuest(application, profile, url, expression, userGesture = false) {
+  return application.evaluate(({ BrowserWindow }, { profile, url, expression, userGesture }) => {
     const page = BrowserWindow.getAllWindows()[0].contentView.children.map(view => view.webContents).find(wc =>
       wc?.getURL() === url && wc.session.storagePath?.endsWith('profile-' + profile) && !wc.isLoadingMainFrame());
-    return page?.executeJavaScript(expression);
-  }, { profile, url, expression });
+    return page?.executeJavaScript(expression, userGesture);
+  }, { profile, url, expression, userGesture });
 }
 
 async function waitForGuest(window, application, profile, url) {
@@ -55,7 +55,8 @@ async function inspectPopup(application, url, expression) {
       const popup = BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url && !win.webContents.isLoading());
       if (!popup) return null;
       try {
-        return await popup.webContents.executeJavaScript(expression);
+        const value = await popup.webContents.executeJavaScript(expression);
+        return { value, title: popup.getTitle() };
       } finally {
         popup.close();
       }
@@ -160,9 +161,9 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
   assert.deepEqual(await getGuest(application, 2, url, stores), [null, '']);
   screenshot('session-isolation');
 
-  await getGuest(application, 1, url, 'void window.open("/signin", "signin", "width=450,height=350")');
+  await getGuest(application, 1, url, 'void window.open("/signin", "signin", "width=450,height=350")', true);
   assert.deepEqual(await inspectPopup(application, origin + '/signin', '[!!window.opener, ...' + stores + ']'),
-    [true, 'Profile One', 'deckMarker=Profile-One']);
+    { value: [true, 'Profile One', 'deckMarker=Profile-One'], title: origin + ' — Sign in' });
   await getGuest(application, 1, url, `(() => {
     const form = document.createElement('form');
     form.action = '/post';
@@ -174,8 +175,8 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
     form.append(input);
     document.body.append(form);
     form.submit();
-  })()`);
-  assert.equal(await inspectPopup(application, origin + '/post', 'document.body.innerText'), 'POST proof=profile+one');
+  })()`, true);
+  assert.equal((await inspectPopup(application, origin + '/post', 'document.body.innerText')).value, 'POST proof=profile+one');
 
   await visit(1, origin + '/second');
   await pane(1).getByRole('button', { name: 'Back', exact: true }).click();

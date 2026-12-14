@@ -62,6 +62,12 @@ function restrictNavigation(contents, allows) {
   }
 }
 
+function popupTitle(url, pageTitle = '') {
+  const origin = webURL(url) ? new URL(url).origin : 'about:blank';
+  const title = pageTitle.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '').trim();
+  return title ? origin + ' — ' + title : origin;
+}
+
 function navigate(tab, url) {
   tab.url = url;
   tab.error = '';
@@ -106,7 +112,12 @@ function makeTab(profile, url = profile.home, select = true) {
         return {
           action: 'allow',
           outlivesOpener: detached,
-          overrideBrowserWindowOptions: { parent: detached ? undefined : win, autoHideMenuBar: true, webPreferences },
+          overrideBrowserWindowOptions: {
+            parent: detached ? undefined : win,
+            autoHideMenuBar: true,
+            title: popupTitle(url),
+            webPreferences,
+          },
         };
       }
     } else if (target) {
@@ -115,8 +126,14 @@ function makeTab(profile, url = profile.home, select = true) {
     return { action: 'deny' };
   });
   wc.on('did-create-window', popup => {
-    restrictNavigation(popup.webContents, url => url === 'about:blank' || Boolean(webURL(url)));
-    popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    const contents = popup.webContents;
+    restrictNavigation(contents, url => url === 'about:blank' || Boolean(webURL(url)));
+    contents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    contents.on('did-navigate', (_event, url) => popup.setTitle(popupTitle(url, contents.getTitle())));
+    popup.on('page-title-updated', (event, title) => {
+      event.preventDefault();
+      popup.setTitle(popupTitle(contents.getURL(), title));
+    });
   });
   wc.on('focus', () => {
     if (!attached.has(view) || config.active === profile.id) return;
