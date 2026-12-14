@@ -1,0 +1,61 @@
+name: Build Windows x64
+
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: cargo test --locked --target x86_64-pc-windows-msvc
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Name portable asset
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $package = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0]
+            if ($env:GITHUB_REF_NAME -cne "v$($package.version)") {
+              throw "Tag must match the Cargo package version: v$($package.version)"
+            }
+          }
+          Copy-Item target/x86_64-pc-windows-msvc/release/profiledeck.exe ProfileDeck-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ProfileDeck-windows-x64
+          path: ProfileDeck-windows-x64.exe
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ProfileDeck-windows-x64
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release view "$tag" --repo "$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" ProfileDeck-windows-x64.exe --repo "$env:GITHUB_REPOSITORY" --clobber
+          } else {
+            $flags = @()
+            if ($tag.Contains('-')) { $flags += '--prerelease' }
+            gh release create "$tag" ProfileDeck-windows-x64.exe --repo "$env:GITHUB_REPOSITORY" --verify-tag --generate-notes @flags
+          }
+          exit $LASTEXITCODE
