@@ -265,19 +265,33 @@ function trusted(event) {
   return win && event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame;
 }
 
-app.whenReady().then(() => {
-  configPath = path.join(app.getPath('userData'), 'profiles.json');
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  try {
-    config = restoreConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')));
-  } catch {
-    config = defaultConfig();
-  }
-  ipcMain.handle('deck:get', event => trusted(event) ? state() : null);
-  ipcMain.handle('deck:action', (event, data) => Boolean(trusted(event) && data && action(data)));
-  ipcMain.on('deck:bounds', (event, rectangles) => { if (trusted(event)) applyBounds(rectangles); });
-  createWindow();
-  app.on('activate', () => { if (!win) createWindow(); });
-});
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (!win) {
+      if (app.isReady() && config) createWindow();
+      return;
+    }
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
 
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+  app.whenReady().then(() => {
+    configPath = path.join(app.getPath('userData'), 'profiles.json');
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    try {
+      config = restoreConfig(JSON.parse(fs.readFileSync(configPath, 'utf8')));
+    } catch {
+      config = defaultConfig();
+    }
+    ipcMain.handle('deck:get', event => trusted(event) ? state() : null);
+    ipcMain.handle('deck:action', (event, data) => Boolean(trusted(event) && data && action(data)));
+    ipcMain.on('deck:bounds', (event, rectangles) => { if (trusted(event)) applyBounds(rectangles); });
+    createWindow();
+    app.on('activate', () => { if (!win) createWindow(); });
+  });
+
+  app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+}

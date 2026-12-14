@@ -1,12 +1,14 @@
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, execFile } = require('node:child_process');
 const { mkdtemp, rm, readFile } = require('node:fs/promises');
 const { createServer } = require('node:http');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { test } = require('node:test');
+const { promisify } = require('node:util');
 const { _electron } = require('playwright');
+const electron = require('electron');
 
 const fixture = '<!doctype html><meta charset="utf-8"><title>Isolation check</title>' +
   '<style>body{margin:0;background:#172131;color:#eaf1ff;font:16px system-ui}main{max-width:460px;margin:12vh auto;padding:30px}' +
@@ -92,6 +94,17 @@ test('desktop layouts, tabs, navigation, profile isolation and settings persiste
 
   await countPanes(4);
   for (let id = 1; id <= 4; id++) await waitForGuest(window, application, id, 'profiledeck://home/');
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].minimize());
+  await promisify(execFile)(electron, ['.'], {
+    cwd: path.join(__dirname, '..'),
+    env: { ...process.env, PROFILEDECK_DATA_DIR: data },
+    timeout: 5000,
+  });
+  for (let attempt = 0; attempt < 50; attempt++) {
+    if (await application.evaluate(({ BrowserWindow }) => !BrowserWindow.getAllWindows()[0].isMinimized())) break;
+    await delay(50);
+  }
+  assert.deepEqual(await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().map(win => win.isMinimized())), [false]);
   screenshot('four-panes');
   await tool('Add profile').click();
   await tool('Add profile').click();
