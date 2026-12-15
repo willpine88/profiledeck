@@ -2,6 +2,8 @@
 
 mod profiles;
 mod update;
+#[cfg(windows)]
+mod window_events;
 
 #[cfg(windows)]
 mod browser;
