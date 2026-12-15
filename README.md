@@ -15,7 +15,7 @@ Nếu trình duyệt chưa có profile, hãy mở Edge/Chrome và hoàn tất th
 
 ## Cập nhật và build
 
-ProfileDeck kiểm tra bản phát hành ổn định khi khởi động và mỗi bốn giờ. Khi có phiên bản mới, mở **Settings → Download and install**. Ứng dụng kiểm tra SHA-256 do GitHub công bố trước khi thay tệp và khởi động lại. Bản cũ được giữ lại trong lúc thay thế và dùng để khôi phục nếu không khởi động được tệp mới.
+ProfileDeck kiểm tra bản phát hành ổn định khi khởi động và mỗi bốn giờ. Khi có phiên bản mới, mở **Settings → Download v<version>**. Ứng dụng tải tệp vào thư mục Downloads của Windows, kiểm tra kích thước và SHA-256 do GitHub công bố, rồi mở File Explorer và chọn tệp (ví dụ `ProfileDeck-v0.2.4-windows-x64.exe`). Hãy đóng ProfileDeck rồi tự mở tệp vừa tải. Ứng dụng không thay thế tệp đang chạy và không tự khởi động bản mới.
 
 Trên Windows, cài Rust stable (tối thiểu 1.97), Visual Studio Build Tools với **Desktop development with C++** và Windows SDK:
 

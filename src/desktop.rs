@@ -141,7 +141,6 @@ struct Desktop {
     updating: bool,
     manual_check: bool,
     next_check: Instant,
-    clean_backup_at: Option<Instant>,
     panes: Vec<(usize, RECT)>,
     _hooks: Option<window_events::Hooks>,
     startup_pages: StartupPages,
@@ -174,7 +173,6 @@ impl Desktop {
             updating: false,
             manual_check: false,
             next_check: Instant::now(),
-            clean_backup_at: Some(Instant::now() + Duration::from_secs(1)),
             panes: Vec::new(),
             _hooks: None,
             startup_pages: StartupPages::default(),
@@ -323,7 +321,7 @@ impl Desktop {
                 menu.append(2, "Undock active pane");
             }
             if let Some(update) = &self.available {
-                menu.append(4, &format!("Download and install v{}", update.version));
+                menu.append(4, &format!("Download v{}", update.version));
             } else if !self.updating {
                 menu.append(3, "Check for updates");
             }
@@ -378,13 +376,6 @@ impl Desktop {
     }
 
     fn tick(&mut self, hwnd: HWND) {
-        if self
-            .clean_backup_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.clean_backup_at = None;
-            update::remove_backup();
-        }
         let mut reflow = false;
         for slot in &mut self.slots {
             let Some(entry) = slot else {
@@ -499,7 +490,7 @@ impl Desktop {
             match event {
                 UpdateEvent::Checked(Ok(Some(update))) => {
                     self.snapshot.status = format!(
-                        "ProfileDeck v{} is available · Settings to install",
+                        "ProfileDeck v{} is available · Download from Settings",
                         update.version
                     );
                     self.available = Some(update);
@@ -510,13 +501,26 @@ impl Desktop {
                 UpdateEvent::Checked(Err(err)) if self.manual_check => {
                     self.snapshot.status = format!("Update check failed: {err}")
                 }
-                UpdateEvent::Downloaded(Ok(file)) => match update::launch_replacement(file) {
-                    Ok(()) => {
-                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                        return;
+                UpdateEvent::Downloaded(Ok(file)) => {
+                    self.snapshot.status =
+                        "Update saved to Downloads · Close ProfileDeck, then run the downloaded file."
+                            .into();
+                    let mut details = format!(
+                        "Update saved to:\n{}\n\nClose ProfileDeck, then run the downloaded file.",
+                        file.display()
+                    );
+                    if let Err(err) = update::reveal_download(&file) {
+                        details.push_str(&format!("\n\nCould not open File Explorer: {err}"));
                     }
-                    Err(err) => self.snapshot.status = err,
-                },
+                    unsafe {
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            &HSTRING::from(details),
+                            w!("ProfileDeck update downloaded"),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                }
                 UpdateEvent::Downloaded(Err(err)) => {
                     self.snapshot.status = format!("Download failed: {err}")
                 }
@@ -1398,15 +1402,7 @@ fn open() -> windows::core::Result<()> {
 pub fn run() {
     let result = (|| unsafe {
         let lock = CreateMutexW(None, false, w!("Local\\ProfileDeck.Desktop"))?;
-        let timeout = if std::env::args_os()
-            .nth(1)
-            .is_some_and(|arg| arg == "--updated")
-        {
-            15_000
-        } else {
-            0
-        };
-        let acquired = WaitForSingleObject(lock, timeout);
+        let acquired = WaitForSingleObject(lock, 0);
         if acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED {
             let _ = CloseHandle(lock);
             return Ok(());
