@@ -81,15 +81,11 @@ fn divider() -> impl IntoElement {
     view().w(px(1.0)).h(px(24.0)).bg(rgb(0x393f4c))
 }
 
-fn grid(count: usize, columns: usize, color: u32, filled: bool) -> impl IntoElement {
+fn grid(count: usize, columns: usize, color: u32) -> impl IntoElement {
     (0..count.div_ceil(columns)).fold(view().flex_col().gap(px(2.0)), |grid, _| {
         grid.child((0..columns).fold(view().flex_row().gap(px(2.0)), |row, _| {
             let dot = view().w(px(5.0)).h(px(5.0)).rounded(px(1.0));
-            row.child(if filled {
-                dot.bg(rgb(color))
-            } else {
-                dot.border_1().border_color(rgb(color))
-            })
+            row.child(dot.border_1().border_color(rgb(color)))
         }))
     })
 }
@@ -203,7 +199,7 @@ fn toolbar(ToolbarProps { host, shared, link }: ToolbarProps) -> impl IntoElemen
                     let dispatch = dispatch.clone();
                     move || dispatch(Action::Layout(count))
                 },
-                grid(count, columns, 0xbfcce0, false),
+                grid(count, columns, 0xbfcce0),
             ))
         },
     );
@@ -218,11 +214,13 @@ fn toolbar(ToolbarProps { host, shared, link }: ToolbarProps) -> impl IntoElemen
                 .h(px(52.0))
                 .gap(px(9.0))
                 .child(
-                    view()
-                        .p(px(6.0))
-                        .rounded(px(7.0))
-                        .bg(rgb(0x37291f))
-                        .child(grid(4, 2, 0xf5a764, true)),
+                    image(nsh_core::element::ImageSrc::rgba(
+                        64,
+                        64,
+                        include_bytes!("../assets/profiledeck.rgba"),
+                    ))
+                    .w(px(27.0))
+                    .h(px(27.0)),
                 )
                 .child(
                     text("ProfileDeck")

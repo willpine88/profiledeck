@@ -63,11 +63,24 @@ mod windows_update {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::{
+        ffi::OsString,
         fs::{self, OpenOptions},
         io::{Read, Write},
-        path::PathBuf,
-        process::Command,
+        os::windows::ffi::OsStringExt,
+        path::{Path, PathBuf},
         time::Duration,
+    };
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
+            Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW},
+            System::Com::CoTaskMemFree,
+            UI::Shell::{
+                FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+                SHOpenFolderAndSelectItems, SHParseDisplayName,
+            },
+        },
+        core::HSTRING,
     };
 
     const LATEST: &str = "https://api.github.com/repos/willpine88/profiledeck/releases/latest";
@@ -101,20 +114,31 @@ mod windows_update {
     }
 
     pub fn download(update: Update) -> Result<PathBuf, String> {
-        let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        let staged = exe.with_extension(format!("{}.download", std::process::id()));
+        let folder = unsafe {
+            let path = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)
+                .map_err(|err| format!("Cannot locate Downloads: {err}"))?;
+            let folder = PathBuf::from(OsString::from_wide(path.as_wide()));
+            CoTaskMemFree(Some(path.0.cast()));
+            folder
+        };
+        let mut response = agent(Duration::from_secs(120))
+            .get(&update.url)
+            .header("User-Agent", format!("ProfileDeck/{VERSION}"))
+            .call()
+            .map_err(|err| err.to_string())?;
+        save_download(&folder, &update, response.body_mut().as_reader())
+    }
+
+    fn save_download(folder: &Path, update: &Update, reader: impl Read) -> Result<PathBuf, String> {
+        let name = format!("ProfileDeck-v{}-windows-x64", update.version);
+        let staged = folder.join(format!("{name}.{}.download", std::process::id()));
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&staged)
-            .map_err(|err| format!("Cannot stage the update next to ProfileDeck: {err}"))?;
+            .map_err(|err| format!("Cannot save the update in Downloads: {err}"))?;
         let result = (|| {
-            let mut response = agent(Duration::from_secs(120))
-                .get(&update.url)
-                .header("User-Agent", format!("ProfileDeck/{VERSION}"))
-                .call()
-                .map_err(|err| err.to_string())?;
-            let mut reader = response.body_mut().as_reader().take(update.size + 1);
+            let mut reader = reader.take(update.size + 1);
             let mut hash = Sha256::new();
             let mut total = 0;
             let mut buffer = [0; 32 * 1024];
@@ -131,61 +155,78 @@ mod windows_update {
             if total != update.size || format!("{:x}", hash.finalize()) != update.digest {
                 return Err("Release file did not match GitHub’s size and SHA-256.".into());
             }
-            file.sync_all().map_err(|err| err.to_string())
-        })();
-        drop(file);
-        match result {
-            Ok(()) => Ok(staged),
-            Err(err) => {
-                let _ = fs::remove_file(&staged);
-                Err(err)
-            }
-        }
-    }
-
-    pub fn launch_replacement(staged: PathBuf) -> Result<(), String> {
-        let result = (|| {
-            let exe = std::env::current_exe()?;
-            let backup = exe.with_extension("exe.old");
-            fs::rename(&exe, &backup)?;
-            if let Err(err) = fs::rename(&staged, &exe) {
-                return restore(&backup, &exe, err);
-            }
-            if let Err(err) = Command::new(&exe).arg("--updated").spawn() {
-                fs::remove_file(&exe)?;
-                return restore(&backup, &exe, err);
-            }
-            Ok(())
+            file.sync_all().map_err(|err| err.to_string())?;
+            drop(file);
+            finish_download(&staged, folder, &name)
         })();
         if result.is_err() {
-            let _ = fs::remove_file(staged);
+            let _ = fs::remove_file(&staged);
         }
-        result.map_err(|err| format!("Could not apply the update: {err}"))
+        result
     }
 
-    fn restore(
-        backup: &std::path::Path,
-        exe: &std::path::Path,
-        error: std::io::Error,
-    ) -> std::io::Result<()> {
-        fs::rename(backup, exe).map_err(|restore_err| {
-            std::io::Error::other(format!(
-                "{error}; rollback failed ({restore_err}); previous executable: {}",
-                backup.display()
-            ))
-        })?;
-        Err(error)
+    fn finish_download(staged: &Path, folder: &Path, name: &str) -> Result<PathBuf, String> {
+        let from = HSTRING::from(staged.as_os_str());
+        for copy in 0..=u32::MAX {
+            let filename = if copy == 0 {
+                format!("{name}.exe")
+            } else {
+                format!("{name} ({copy}).exe")
+            };
+            let path = folder.join(filename);
+            let to = HSTRING::from(path.as_os_str());
+            match unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) } {
+                Ok(()) => return Ok(path),
+                Err(err)
+                    if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
+                        .iter()
+                        .any(|code| err.code() == code.to_hresult()) => {}
+                Err(err) => return Err(format!("Cannot save the verified update: {err}")),
+            }
+        }
+        Err("Cannot find an unused filename in Downloads.".into())
     }
 
-    pub fn remove_backup() {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = fs::remove_file(exe.with_extension("exe.old"));
+    pub fn reveal_download(file: &Path) -> windows::core::Result<()> {
+        let path = HSTRING::from(file.as_os_str());
+        unsafe {
+            let mut item = std::ptr::null_mut();
+            SHParseDisplayName(&path, None, &mut item, 0, None)?;
+            let result = SHOpenFolderAndSelectItems(item, None, 0);
+            CoTaskMemFree(Some(item.cast()));
+            result
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn saves_only_verified_downloads_without_overwriting_existing_files() {
+        let folder =
+            std::env::temp_dir().join(format!("profiledeck-update-test-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let update = Update {
+            version: Version::new(0, 2, 4),
+            url: String::new(),
+            digest: format!("{:x}", Sha256::digest(b"valid")),
+            size: 5,
+        };
+        for bytes in [b"wrong".as_slice(), b"vali", b"valid!"] {
+            assert!(save_download(&folder, &update, bytes).is_err());
+            assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        }
+        let original = folder.join("ProfileDeck-v0.2.4-windows-x64.exe");
+        fs::write(&original, b"existing").unwrap();
+        let path = save_download(&folder, &update, b"valid".as_slice()).unwrap();
+        assert_eq!(path, folder.join("ProfileDeck-v0.2.4-windows-x64 (1).exe"));
+        assert_eq!(fs::read(&original).unwrap(), b"existing");
+        assert_eq!(fs::read(path).unwrap(), b"valid");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        fs::remove_dir_all(folder).unwrap();
     }
 }
 
 #[cfg(windows)]
-pub use windows_update::{check, download, launch_replacement, remove_backup};
+pub use windows_update::{check, download, reveal_download};
 
 #[cfg(test)]
 mod tests {

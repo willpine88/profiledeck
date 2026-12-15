@@ -32,6 +32,8 @@ use windows::{
 const APP_MESSAGE: u32 = WM_APP + 1;
 const TIMER: usize = 1;
 const FOOTER_HEIGHT: i32 = 24;
+const COPYRIGHT: &str = concat!("© ", env!("CARGO_PKG_AUTHORS"));
+const APP_ICON: PCWSTR = PCWSTR(1usize as *const u16);
 const PANE_HEADER: i32 = 24;
 const PANE_BORDER: i32 = 2;
 const RECOVERY_MS: u32 = 10_000;
@@ -139,7 +141,6 @@ struct Desktop {
     updating: bool,
     manual_check: bool,
     next_check: Instant,
-    clean_backup_at: Option<Instant>,
     panes: Vec<(usize, RECT)>,
     _hooks: Option<window_events::Hooks>,
     startup_pages: StartupPages,
@@ -172,7 +173,6 @@ impl Desktop {
             updating: false,
             manual_check: false,
             next_check: Instant::now(),
-            clean_backup_at: Some(Instant::now() + Duration::from_secs(1)),
             panes: Vec::new(),
             _hooks: None,
             startup_pages: StartupPages::default(),
@@ -315,12 +315,13 @@ impl Desktop {
     fn settings(&mut self, hwnd: HWND) {
         match menu(hwnd, |menu| {
             menu.append(0, &format!("ProfileDeck v{}", update::VERSION));
+            menu.append(5, "About ProfileDeck");
             menu.append(1, "Refresh local profiles");
             if self.slots[self.snapshot.active].is_some() {
                 menu.append(2, "Undock active pane");
             }
             if let Some(update) = &self.available {
-                menu.append(4, &format!("Download and install v{}", update.version));
+                menu.append(4, &format!("Download v{}", update.version));
             } else if !self.updating {
                 menu.append(3, "Check for updates");
             }
@@ -332,6 +333,16 @@ impl Desktop {
             }
             3 => self.check_updates(true),
             4 => self.download(),
+            5 => unsafe {
+                let details =
+                    HSTRING::from(format!("ProfileDeck v{}\n\n{COPYRIGHT}", update::VERSION));
+                let _ = MessageBoxW(
+                    Some(hwnd),
+                    &details,
+                    w!("About ProfileDeck"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            },
             _ => (),
         }
     }
@@ -365,13 +376,6 @@ impl Desktop {
     }
 
     fn tick(&mut self, hwnd: HWND) {
-        if self
-            .clean_backup_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.clean_backup_at = None;
-            update::remove_backup();
-        }
         let mut reflow = false;
         for slot in &mut self.slots {
             let Some(entry) = slot else {
@@ -486,7 +490,7 @@ impl Desktop {
             match event {
                 UpdateEvent::Checked(Ok(Some(update))) => {
                     self.snapshot.status = format!(
-                        "ProfileDeck v{} is available · Settings to install",
+                        "ProfileDeck v{} is available · Download from Settings",
                         update.version
                     );
                     self.available = Some(update);
@@ -497,13 +501,26 @@ impl Desktop {
                 UpdateEvent::Checked(Err(err)) if self.manual_check => {
                     self.snapshot.status = format!("Update check failed: {err}")
                 }
-                UpdateEvent::Downloaded(Ok(file)) => match update::launch_replacement(file) {
-                    Ok(()) => {
-                        let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                        return;
+                UpdateEvent::Downloaded(Ok(file)) => {
+                    self.snapshot.status =
+                        "Update saved to Downloads · Close ProfileDeck, then run the downloaded file."
+                            .into();
+                    let mut details = format!(
+                        "Update saved to:\n{}\n\nClose ProfileDeck, then run the downloaded file.",
+                        file.display()
+                    );
+                    if let Err(err) = update::reveal_download(&file) {
+                        details.push_str(&format!("\n\nCould not open File Explorer: {err}"));
                     }
-                    Err(err) => self.snapshot.status = err,
-                },
+                    unsafe {
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            &HSTRING::from(details),
+                            w!("ProfileDeck update downloaded"),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                }
                 UpdateEvent::Downloaded(Err(err)) => {
                     self.snapshot.status = format!("Download failed: {err}")
                 }
@@ -1087,7 +1104,18 @@ fn paint_deck(dc: HDC, dirty: &RECT, client: RECT, dp: impl Fn(i32) -> i32, app:
             "Independent sessions",
             RECT {
                 left: dp(26),
-                right: dp(155),
+                right: dp(160),
+                ..footer
+            },
+            0xa5b2c7,
+            DT_LEFT,
+        );
+        draw_text(
+            dc,
+            COPYRIGHT,
+            RECT {
+                left: dp(174),
+                right: dp(250),
                 ..footer
             },
             0xa5b2c7,
@@ -1097,7 +1125,7 @@ fn paint_deck(dc: HDC, dirty: &RECT, client: RECT, dp: impl Fn(i32) -> i32, app:
             dc,
             &app.snapshot.status,
             RECT {
-                left: dp(160),
+                left: dp(254),
                 right: client.right - dp(155),
                 ..footer
             },
@@ -1275,9 +1303,11 @@ fn open() -> windows::core::Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?.into();
         let class = w!("ProfileDeck.Window");
+        let icon = LoadIconW(Some(instance), APP_ICON)?;
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
+            hIcon: icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: class,
             ..Default::default()
@@ -1299,6 +1329,21 @@ fn open() -> windows::core::Result<()> {
             Some(instance),
             None,
         )?;
+        let dpi = GetDpiForWindow(hwnd);
+        let small_icon = LoadImageW(
+            Some(instance),
+            APP_ICON,
+            IMAGE_ICON,
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+            LR_SHARED,
+        )?;
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small_icon.0 as isize)),
+        );
         let dark = 1u32;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1357,15 +1402,7 @@ fn open() -> windows::core::Result<()> {
 pub fn run() {
     let result = (|| unsafe {
         let lock = CreateMutexW(None, false, w!("Local\\ProfileDeck.Desktop"))?;
-        let timeout = if std::env::args_os()
-            .nth(1)
-            .is_some_and(|arg| arg == "--updated")
-        {
-            15_000
-        } else {
-            0
-        };
-        let acquired = WaitForSingleObject(lock, timeout);
+        let acquired = WaitForSingleObject(lock, 0);
         if acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED {
             let _ = CloseHandle(lock);
             return Ok(());
@@ -1398,6 +1435,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_app_icon_loads_at_title_bar_and_explorer_sizes() {
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap().into();
+            for size in [16, 32, 48, 256] {
+                let icon = LoadImageW(
+                    Some(instance),
+                    APP_ICON,
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    IMAGE_FLAGS(0),
+                )
+                .expect("embedded ProfileDeck icon");
+                DestroyIcon(HICON(icon.0)).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn recovery_accepts_more_windows_from_the_replacement_process_without_resetting_the_deadline() {
