@@ -1,5 +1,7 @@
 # ProfileDeck
 
+© Duy Thông
+
 ProfileDeck là ứng dụng Windows x64 viết bằng Rust. [Native Shell](https://nsh.dev/) vẽ thanh công cụ bằng Direct2D; Win32 quản lý các cửa sổ thật của Edge và Chrome.
 
 ## Sử dụng

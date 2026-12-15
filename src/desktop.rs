@@ -32,6 +32,8 @@ use windows::{
 const APP_MESSAGE: u32 = WM_APP + 1;
 const TIMER: usize = 1;
 const FOOTER_HEIGHT: i32 = 24;
+const COPYRIGHT: &str = concat!("© ", env!("CARGO_PKG_AUTHORS"));
+const APP_ICON: PCWSTR = PCWSTR(1usize as *const u16);
 const PANE_HEADER: i32 = 24;
 const PANE_BORDER: i32 = 2;
 const RECOVERY_MS: u32 = 10_000;
@@ -315,6 +317,7 @@ impl Desktop {
     fn settings(&mut self, hwnd: HWND) {
         match menu(hwnd, |menu| {
             menu.append(0, &format!("ProfileDeck v{}", update::VERSION));
+            menu.append(5, "About ProfileDeck");
             menu.append(1, "Refresh local profiles");
             if self.slots[self.snapshot.active].is_some() {
                 menu.append(2, "Undock active pane");
@@ -332,6 +335,16 @@ impl Desktop {
             }
             3 => self.check_updates(true),
             4 => self.download(),
+            5 => unsafe {
+                let details =
+                    HSTRING::from(format!("ProfileDeck v{}\n\n{COPYRIGHT}", update::VERSION));
+                let _ = MessageBoxW(
+                    Some(hwnd),
+                    &details,
+                    w!("About ProfileDeck"),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            },
             _ => (),
         }
     }
@@ -1087,7 +1100,18 @@ fn paint_deck(dc: HDC, dirty: &RECT, client: RECT, dp: impl Fn(i32) -> i32, app:
             "Independent sessions",
             RECT {
                 left: dp(26),
-                right: dp(155),
+                right: dp(160),
+                ..footer
+            },
+            0xa5b2c7,
+            DT_LEFT,
+        );
+        draw_text(
+            dc,
+            COPYRIGHT,
+            RECT {
+                left: dp(174),
+                right: dp(250),
                 ..footer
             },
             0xa5b2c7,
@@ -1097,7 +1121,7 @@ fn paint_deck(dc: HDC, dirty: &RECT, client: RECT, dp: impl Fn(i32) -> i32, app:
             dc,
             &app.snapshot.status,
             RECT {
-                left: dp(160),
+                left: dp(254),
                 right: client.right - dp(155),
                 ..footer
             },
@@ -1275,9 +1299,11 @@ fn open() -> windows::core::Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(None)?.into();
         let class = w!("ProfileDeck.Window");
+        let icon = LoadIconW(Some(instance), APP_ICON)?;
         let wc = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
+            hIcon: icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: class,
             ..Default::default()
@@ -1299,6 +1325,21 @@ fn open() -> windows::core::Result<()> {
             Some(instance),
             None,
         )?;
+        let dpi = GetDpiForWindow(hwnd);
+        let small_icon = LoadImageW(
+            Some(instance),
+            APP_ICON,
+            IMAGE_ICON,
+            GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+            GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+            LR_SHARED,
+        )?;
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(small_icon.0 as isize)),
+        );
         let dark = 1u32;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -1398,6 +1439,25 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_app_icon_loads_at_title_bar_and_explorer_sizes() {
+        unsafe {
+            let instance = GetModuleHandleW(None).unwrap().into();
+            for size in [16, 32, 48, 256] {
+                let icon = LoadImageW(
+                    Some(instance),
+                    APP_ICON,
+                    IMAGE_ICON,
+                    size,
+                    size,
+                    IMAGE_FLAGS(0),
+                )
+                .expect("embedded ProfileDeck icon");
+                DestroyIcon(HICON(icon.0)).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn recovery_accepts_more_windows_from_the_replacement_process_without_resetting_the_deadline() {
